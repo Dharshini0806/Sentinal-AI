@@ -1,0 +1,358 @@
+"""Real Gemini Multi-Agent Runtime: Tool Calling + Strict Structured JSON Outputs.
+
+No hardcoded reasoning or simulated fallback narratives. Every planning step
+and specialist finding is produced by Gemini and grounded against the shared
+InvestigationBlackboard.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import threading
+from typing import Any, Callable
+
+import requests
+
+from backend.agents.blackboard import InvestigationBlackboard
+from backend.agents.tools import execute_agent_tool
+from backend.models import AgentSpec, EvidenceCitation
+
+
+class GeminiConfigError(RuntimeError):
+    """Raised when GEMINI_API_KEY is not configured."""
+
+
+class GeminiRuntimeError(RuntimeError):
+    """Raised when Gemini API returns an error or invalid structured output."""
+
+
+def _load_dotenv_key() -> str:
+    env_path = Path(__file__).resolve().parent.parent.parent / ".env"
+    if not env_path.exists():
+        return ""
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+            return v.strip().strip('"').strip("'")
+    return ""
+
+
+def to_gemini_response_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Converts JSON Schema to Gemini v1beta OpenAPI-subset responseSchema."""
+    out: dict[str, Any] = {}
+    if "type" in schema:
+        t = str(schema["type"]).upper()
+        out["type"] = t
+    if "description" in schema:
+        out["description"] = schema["description"]
+    if "enum" in schema:
+        out["enum"] = list(schema["enum"])
+    if "properties" in schema and isinstance(schema["properties"], dict):
+        out["properties"] = {
+            k: to_gemini_response_schema(v) for k, v in schema["properties"].items()
+        }
+    if "required" in schema:
+        out["required"] = list(schema["required"])
+    if "items" in schema and isinstance(schema["items"], dict):
+        out["items"] = to_gemini_response_schema(schema["items"])
+    return out
+
+
+def to_function_declarations(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Converts AgentSpec tools into Gemini functionDeclarations."""
+    decls = []
+    for t in tools:
+        decl: dict[str, Any] = {
+            "name": t["name"],
+            "description": t["description"],
+        }
+        params = t.get("parameters", {})
+        if isinstance(params, dict) and params.get("properties"):
+            decl["parameters"] = to_gemini_response_schema(params)
+        decls.append(decl)
+    return decls
+
+
+def validate_required_fields(payload: dict[str, Any], schema: dict[str, Any]) -> None:
+    missing = [k for k in schema.get("required", []) if k not in payload]
+    if missing:
+        raise GeminiRuntimeError(f"Structured output missing required fields: {missing}")
+
+
+class GeminiAgentClient:
+    """Executes Sentinel AI agents using Gemini generateContent + structured JSON."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        post_fn: Callable[..., Any] | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._runtime_api_key = (api_key or "").strip()
+        self._runtime_model = (model or "").strip()
+        self._post_fn = post_fn or requests.post
+
+    def set_config(self, api_key: str, model: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            self._runtime_api_key = api_key.strip()
+            if model and model.strip():
+                self._runtime_model = model.strip()
+            return self.status()
+
+    def _resolve_key_and_model(self) -> tuple[str, str, str]:
+        with self._lock:
+            model = self._runtime_model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+            if self._runtime_api_key:
+                return self._runtime_api_key, model, "runtime"
+            env_key = os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
+            if env_key:
+                return env_key, model, "env"
+            dotenv_key = _load_dotenv_key()
+            if dotenv_key:
+                return dotenv_key, model, "dotenv"
+            return "", model, "none"
+
+    def status(self) -> dict[str, Any]:
+        key, model, source = self._resolve_key_and_model()
+        return {
+            "configured": bool(key),
+            "model": model,
+            "source": source,
+        }
+
+    def _call_generate_content(self, body: dict[str, Any]) -> dict[str, Any]:
+        api_key, model, _ = self._resolve_key_and_model()
+        if not api_key:
+            raise GeminiConfigError(
+                "GEMINI_API_KEY is required for Phase 2 real multi-agent reasoning. "
+                "Set GEMINI_API_KEY in environment or configure it via the Gemini Engine modal."
+            )
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        try:
+            resp = self._post_fn(url, json=body, timeout=25)
+        except Exception as exc:
+            raise GeminiRuntimeError(f"Gemini HTTP request failed: {exc}") from exc
+
+        if not getattr(resp, "ok", False):
+            detail = getattr(resp, "text", "")[:400]
+            raise GeminiRuntimeError(f"Gemini API error ({getattr(resp, 'status_code', 'unknown')}): {detail}")
+
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise GeminiRuntimeError(f"Gemini returned no candidates: {data}")
+        return candidates[0]
+
+    @staticmethod
+    def _extract_json_text(candidate: dict[str, Any]) -> dict[str, Any]:
+        parts = candidate.get("content", {}).get("parts", [])
+        text_chunks = [p.get("text", "") for p in parts if "text" in p]
+        raw = "".join(text_chunks).strip()
+        if raw.startswith("```"):
+            lines = raw.splitlines()
+            if lines and lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].startswith("```"):
+                lines = lines[:-1]
+            raw = "\n".join(lines).strip()
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise GeminiRuntimeError(f"Gemini did not return valid JSON: {raw[:300]}") from exc
+
+    def run_orchestrator_plan(
+        self,
+        spec: AgentSpec,
+        blackboard: InvestigationBlackboard,
+    ) -> tuple[dict[str, Any], list[EvidenceCitation]]:
+        """Calls Gemini as the Decision Orchestrator to dynamically plan the next step."""
+        ctx = blackboard.to_prompt_context()
+        system_text = f"{spec.system_prompt}\n\nGoal: {spec.goal}"
+        user_prompt = (
+            "Inspect the current Investigation Blackboard JSON below and decide the next dynamic step.\n"
+            "You MUST choose valid ref_id strings from valid_evidence_catalog in evidence_references.\n\n"
+            f"BLACKBOARD_STATE:\n{json.dumps(ctx, indent=2)}"
+        )
+        body = {
+            "systemInstruction": {"parts": [{"text": system_text}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+                "responseSchema": to_gemini_response_schema(spec.output_schema),
+            },
+        }
+        candidate = self._call_generate_content(body)
+        parsed = self._extract_json_text(candidate)
+        validate_required_fields(parsed, spec.output_schema)
+        citations = self._ground_with_repair(
+            system_text=system_text,
+            original_contents=body["contents"],
+            candidate=candidate,
+            parsed=parsed,
+            schema=spec.output_schema,
+            blackboard=blackboard,
+        )
+        return parsed, citations
+
+    def run_specialist_agent(
+        self,
+        spec: AgentSpec,
+        blackboard: InvestigationBlackboard,
+        *,
+        task_instruction: str,
+        on_tool_call: Callable[[str, str, dict[str, Any]], None] | None = None,
+    ) -> tuple[dict[str, Any], list[EvidenceCitation], list[dict[str, Any]]]:
+        """Executes a specialist agent: Gemini tool calling -> deterministic tool runs -> Gemini structured JSON."""
+        ctx = blackboard.to_prompt_context()
+        system_text = f"{spec.system_prompt}\n\nGoal: {spec.goal}"
+        contents: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            f"TASK_INSTRUCTION: {task_instruction}\n\n"
+                            "First invoke your forensic tools to inspect real evidence on the Blackboard. "
+                            "Then provide structured JSON citing exact ref_ids from valid_evidence_catalog.\n\n"
+                            f"BLACKBOARD_STATE:\n{json.dumps(ctx, indent=2)}"
+                        )
+                    }
+                ],
+            }
+        ]
+
+        tool_logs: list[dict[str, Any]] = []
+        decls = to_function_declarations(spec.tools)
+
+        # Phase A: Mandatory Gemini Tool-Calling Loop (mode=ANY on Turn 1, mode=AUTO up to 5 turns)
+        for turn_idx in range(5):
+            fc_mode = "ANY" if turn_idx == 0 else "AUTO"
+            tool_body = {
+                "systemInstruction": {"parts": [{"text": system_text}]},
+                "contents": contents,
+                "tools": [{"functionDeclarations": decls}],
+                "toolConfig": {"functionCallingConfig": {"mode": fc_mode}},
+                "generationConfig": {"temperature": 0.1},
+            }
+            cand = self._call_generate_content(tool_body)
+            model_content = cand.get("content", {})
+            parts = model_content.get("parts", [])
+            fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
+            if not fn_calls:
+                break
+
+            contents.append({"role": "model", "parts": parts})
+            fn_responses = []
+            for fc in fn_calls:
+                t_name = fc["name"]
+                t_args = fc.get("args") or {}
+                try:
+                    t_result = execute_agent_tool(t_name, t_args, blackboard)
+                except ValueError as exc:
+                    t_result = {"error": str(exc)}
+                blackboard.record_tool_observation(spec.agent_id, t_name, t_result)
+                tool_logs.append({"tool_name": t_name, "args": t_args, "result": t_result})
+                if on_tool_call:
+                    on_tool_call(spec.agent_id, t_name, t_result)
+                fn_responses.append(
+                    {
+                        "functionResponse": {
+                            "name": t_name,
+                            "response": {"result": t_result},
+                        }
+                    }
+                )
+            contents.append({"role": "user", "parts": fn_responses})
+
+        if decls and not tool_logs:
+            raise GeminiRuntimeError(
+                f"{spec.agent_id} produced zero tool calls; Gemini must invoke forensic tools and reason only from tool outputs."
+            )
+
+        # Phase B: Structured JSON Synthesis strictly from tool outputs
+        contents.append(
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            "Now return your final forensic assessment strictly as JSON matching the required schema. "
+                            "Reason ONLY from the functionResponse tool outputs above—never calculate metrics yourself. "
+                            "Include >=1 valid ref_id from valid_evidence_catalog in evidence_references."
+                        )
+                    }
+                ],
+            }
+        )
+        json_body = {
+            "systemInstruction": {"parts": [{"text": system_text}]},
+            "contents": contents,
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+                "responseSchema": to_gemini_response_schema(spec.output_schema),
+            },
+        }
+        final_cand = self._call_generate_content(json_body)
+        parsed = self._extract_json_text(final_cand)
+        validate_required_fields(parsed, spec.output_schema)
+        citations = self._ground_with_repair(
+            system_text=system_text,
+            original_contents=contents,
+            candidate=final_cand,
+            parsed=parsed,
+            schema=spec.output_schema,
+            blackboard=blackboard,
+        )
+        return parsed, citations, tool_logs
+
+    def _ground_with_repair(
+        self,
+        *,
+        system_text: str,
+        original_contents: list[dict[str, Any]],
+        candidate: dict[str, Any],
+        parsed: dict[str, Any],
+        schema: dict[str, Any],
+        blackboard: InvestigationBlackboard,
+    ) -> list[EvidenceCitation]:
+        try:
+            return blackboard.verify_evidence_references(parsed.get("evidence_references"))
+        except ValueError:
+            # Ask Gemini once to cite exact ref_ids from valid_evidence_catalog
+            repair_contents = list(original_contents) + [
+                {"role": "model", "parts": candidate.get("content", {}).get("parts", [])},
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": (
+                                "Your previous JSON did not include a valid ref_id from valid_evidence_catalog. "
+                                "Re-emit the exact JSON with evidence_references[].ref_id copied verbatim from "
+                                f"valid_evidence_catalog:\n{json.dumps(blackboard.available_evidence_catalog())}"
+                            )
+                        }
+                    ],
+                },
+            ]
+            repair_body = {
+                "systemInstruction": {"parts": [{"text": system_text}]},
+                "contents": repair_contents,
+                "generationConfig": {
+                    "temperature": 0.0,
+                    "responseMimeType": "application/json",
+                    "responseSchema": to_gemini_response_schema(schema),
+                },
+            }
+            repaired_cand = self._call_generate_content(repair_body)
+            repaired_json = self._extract_json_text(repaired_cand)
+            validate_required_fields(repaired_json, schema)
+            parsed.update(repaired_json)
+            return blackboard.verify_evidence_references(parsed.get("evidence_references"))

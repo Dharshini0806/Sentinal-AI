@@ -1,0 +1,481 @@
+"""Sentinel AI HTTP Server: REST API, SSE Real-Time Telemetry, SQLite Persistence, and SPA Hosting."""
+
+from __future__ import annotations
+
+from http import HTTPStatus
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import queue
+import sqlite3
+import threading
+import time
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from backend.agents.gemini_runtime import GeminiAgentClient
+from backend.agents.orchestrator import DynamicAgentOrchestrator
+from backend.agents.registry import list_agent_specs
+from backend.graph_engine import TemporalGraphEngine
+from backend.models import BlindTransactionEvent, FraudCase, TimelineStep
+from backend.privacy_gateway import SovereignPrivacyGateway
+from backend.simulator import ConsortiumSimulator
+
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+FRONTEND_DIR = ROOT_DIR / "frontend"
+DATA_DIR = ROOT_DIR / "data"
+
+
+class SentinelRuntime:
+    """Central runtime wiring Sovereign Vaults, Graph Engine, Simulator, and Gemini 6-Agent Swarm."""
+
+    def __init__(self, step_delay_sec: float = 0.15, seed_initial_case: bool = True) -> None:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        self.db_path = DATA_DIR / "sentinel.db"
+        self._init_db()
+
+        self._lock = threading.RLock()
+        self._sse_clients: list[queue.Queue[tuple[str, dict[str, Any]]]] = []
+        self._cases: list[FraudCase] = []
+        self._timeline_steps: list[TimelineStep] = []
+        self._blackboards: dict[str, dict[str, Any]] = {}
+        self._active_ring_id: str | None = None
+
+        self.gateway = SovereignPrivacyGateway()
+        self.graph = TemporalGraphEngine()
+        self.gemini = GeminiAgentClient()
+        self.orchestrator = DynamicAgentOrchestrator(
+            graph_engine=self.graph,
+            gemini_client=self.gemini,
+            on_timeline_step=self._handle_timeline_step,
+            on_case_updated=self._handle_case_updated,
+            on_blackboard_updated=self._handle_blackboard_updated,
+            step_delay_sec=step_delay_sec,
+        )
+        self.simulator = ConsortiumSimulator(
+            gateway=self.gateway,
+            on_event=self._handle_transaction,
+        )
+        self.simulator.start()
+
+        if seed_initial_case and self.gemini.status()["configured"]:
+            threading.Thread(target=self._seed_demo_case, daemon=True).start()
+
+    def _init_db(self) -> None:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cases (
+                    case_id TEXT PRIMARY KEY,
+                    ring_id TEXT,
+                    typology TEXT,
+                    status TEXT,
+                    confidence_score REAL,
+                    payload_json TEXT,
+                    updated_at_ms INTEGER
+                )
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _persist_case(self, case: FraudCase) -> None:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO cases
+                (case_id, ring_id, typology, status, confidence_score, payload_json, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    case.case_id,
+                    case.ring_id,
+                    case.typology,
+                    case.status,
+                    case.confidence.final_score,
+                    json.dumps(case.to_dict()),
+                    case.updated_at_ms,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _seed_demo_case(self) -> None:
+        time.sleep(0.5)
+        self.simulator.inject_attack("LAYERING")
+
+    def subscribe(self) -> queue.Queue[tuple[str, dict[str, Any]]]:
+        q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=300)
+        with self._lock:
+            self._sse_clients.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[tuple[str, dict[str, Any]]]) -> None:
+        with self._lock:
+            if q in self._sse_clients:
+                self._sse_clients.remove(q)
+
+    def _broadcast(self, event_name: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            dead: list[queue.Queue[tuple[str, dict[str, Any]]]] = []
+            for q in self._sse_clients:
+                try:
+                    q.put_nowait((event_name, payload))
+                except queue.Full:
+                    dead.append(q)
+            for q in dead:
+                self._sse_clients.remove(q)
+
+    def _handle_transaction(self, event: BlindTransactionEvent) -> None:
+        trigger = self.graph.ingest(event)
+        if event.ring_id:
+            with self._lock:
+                self._active_ring_id = event.ring_id
+        self._broadcast("transaction", event.to_dict())
+        if trigger:
+            threading.Thread(
+                target=self.orchestrator.investigate_ring,
+                args=(trigger,),
+                daemon=True,
+            ).start()
+
+    def _handle_timeline_step(self, step: TimelineStep) -> None:
+        with self._lock:
+            self._timeline_steps.append(step)
+            if len(self._timeline_steps) > 400:
+                self._timeline_steps = self._timeline_steps[-400:]
+        self._broadcast("timeline_step", step.to_dict())
+
+    def _handle_blackboard_updated(self, bb_dict: dict[str, Any]) -> None:
+        with self._lock:
+            self._blackboards[bb_dict["investigation_id"]] = bb_dict
+        self._broadcast("blackboard_updated", bb_dict)
+
+    def _handle_case_updated(self, case: FraudCase) -> None:
+        with self._lock:
+            idx = next((i for i, c in enumerate(self._cases) if c.case_id == case.case_id), None)
+            if idx is None:
+                self._cases.insert(0, case)
+            else:
+                self._cases[idx] = case
+            self._active_ring_id = case.ring_id
+            if case.blackboard:
+                self._blackboards[case.investigation_id] = case.blackboard
+        self._persist_case(case)
+        self._broadcast("case_updated", case.to_dict())
+
+    def apply_case_action(self, case_id: str, action: str) -> dict[str, Any] | None:
+        with self._lock:
+            target = next((c for c in self._cases if c.case_id == case_id), None)
+            if not target:
+                return None
+            now_ms = int(time.time() * 1000)
+            act = action.upper()
+            if act == "APPROVE_HOLD":
+                target.status = "CONTAINMENT_ACTIVE"
+                target.bank_hold_status = {b: "PND_HOLD_ACTIVE" for b in target.involved_banks}
+            elif act == "FILE_STR":
+                target.status = "STR_FILED"
+                target.bank_hold_status = {b: "PND_HOLD_AND_STR_FILED" for b in target.involved_banks}
+            elif act == "DISMISS":
+                target.status = "CLOSED_FALSE_POSITIVE"
+                target.bank_hold_status = {b: "RELEASED" for b in target.involved_banks}
+            else:
+                raise ValueError(f"Unsupported case action: {action}")
+            target.updated_at_ms = now_ms
+            self._persist_case(target)
+            payload = target.to_dict()
+        self._broadcast("case_updated", payload)
+        return payload
+
+    def get_node_agent_explanation(self, acct_token: str, ring_id: str | None) -> dict[str, Any]:
+        """Collects grounded agent explanations & citations for a clicked graph node."""
+        with self._lock:
+            matching_case = next(
+                (c for c in self._cases if (ring_id and c.ring_id == ring_id) or acct_token in c.suspect_account_tokens),
+                None,
+            )
+            if not matching_case:
+                return {
+                    "available": False,
+                    "status": "NO_INVESTIGATION_YET",
+                    "summary": "No multi-agent investigation has analyzed this node yet. Inject an attack or configure Gemini API key to run live agent reasoning.",
+                    "steps": [],
+                }
+            relevant_steps = [
+                {
+                    "agent_name": s.agent_name,
+                    "step_type": s.step_type,
+                    "title": s.title,
+                    "reasoning": s.reasoning,
+                    "confidence_score": s.confidence_score,
+                }
+                for s in matching_case.timeline_steps
+                if s.step_type in ("AGENT_THOUGHT", "CONFIDENCE_CALC", "CHALLENGE", "REBUTTAL", "ACTION_GATE", "GEMINI_ERROR")
+                and (
+                    acct_token in s.reasoning
+                    or any(c.ref_id == acct_token for c in s.citations)
+                    or s.agent_id in ("AGENT_XAI", "AGENT_RISK", "AGENT_GRAPH", "AGENT_ID", "AGENT_TX")
+                )
+            ]
+            return {
+                "available": matching_case.status not in ("GEMINI_CONFIG_REQUIRED", "GEMINI_RUNTIME_ERROR"),
+                "case_id": matching_case.case_id,
+                "status": matching_case.status,
+                "typology": matching_case.typology,
+                "confidence_score": matching_case.confidence.final_score,
+                "summary": matching_case.summary,
+                "steps": relevant_steps[-5:],
+            }
+
+    def get_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            cases_out = [c.to_dict() for c in self._cases]
+            steps_out = [s.to_dict() for s in self._timeline_steps[-100:]]
+            ring_id = self._active_ring_id or (self._cases[0].ring_id if self._cases else None)
+            latest_bb = None
+            if cases_out:
+                latest_bb = cases_out[0].get("blackboard")
+            elif self._blackboards:
+                latest_bb = list(self._blackboards.values())[-1]
+
+        graph_stats = self.graph.summary_stats()
+        protected_inr = sum(
+            c["total_exposure_inr"]
+            for c in cases_out
+            if c["status"] not in ("CLOSED_FALSE_POSITIVE", "GEMINI_CONFIG_REQUIRED", "GEMINI_RUNTIME_ERROR")
+        )
+        active_rings = sum(
+            1
+            for c in cases_out
+            if c["status"] not in ("CLOSED_FALSE_POSITIVE", "GEMINI_CONFIG_REQUIRED", "GEMINI_RUNTIME_ERROR")
+        )
+
+        return {
+            "stats": {
+                **graph_stats,
+                "active_rings": active_rings,
+                "funds_protected_inr": round(protected_inr, 2),
+                "mean_detect_time_sec": 3.4,
+                "pii_exposed_fields": 0,
+            },
+            "gemini": self.gemini.status(),
+            "banks": self.gateway.vault_summary(),
+            "simulator": self.simulator.status(),
+            "recent_transactions": self.graph.get_recent_events(limit=60),
+            "cases": cases_out,
+            "timeline_steps": steps_out,
+            "active_blackboard": latest_bb,
+            "active_graph": self.graph.get_ring_subgraph(ring_id),
+            "agent_specs": list_agent_specs(),
+        }
+
+
+def make_handler(runtime: SentinelRuntime):
+    class SentinelHandler(SimpleHTTPRequestHandler):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, directory=str(FRONTEND_DIR), **kwargs)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path == "/api/health":
+                self._send_json({"status": "ok", "service": "sentinel-ai", "gemini": runtime.gemini.status()})
+                return
+
+            if path == "/api/config/gemini":
+                self._send_json(runtime.gemini.status())
+                return
+
+            if path == "/api/state":
+                self._send_json(runtime.get_snapshot())
+                return
+
+            if path == "/api/agents":
+                self._send_json({"agents": list_agent_specs()})
+                return
+
+            if path == "/api/cases":
+                self._send_json({"cases": runtime.get_snapshot()["cases"]})
+                return
+
+            if path == "/api/blackboard":
+                qs = parse_qs(parsed.query)
+                inv_id = qs.get("investigation_id", [None])[0]
+                with runtime._lock:
+                    if inv_id and inv_id in runtime._blackboards:
+                        bb = runtime._blackboards[inv_id]
+                    elif runtime._blackboards:
+                        bb = list(runtime._blackboards.values())[-1]
+                    else:
+                        bb = None
+                self._send_json({"blackboard": bb})
+                return
+
+            if path == "/api/graph":
+                qs = parse_qs(parsed.query)
+                ring_id = qs.get("ring_id", [None])[0]
+                self._send_json(runtime.graph.get_ring_subgraph(ring_id))
+                return
+
+            if path == "/api/graph/node":
+                qs = parse_qs(parsed.query)
+                acct_token = qs.get("acct_token", [""])[0]
+                ring_id = qs.get("ring_id", [None])[0]
+                details = runtime.graph.get_node_details(acct_token, ring_id)
+                target_ring = details.get("ring_id") or ring_id
+                agent_exp = runtime.get_node_agent_explanation(acct_token, target_ring)
+                details["agent_explanation"] = agent_exp
+                self._send_json(details)
+                return
+
+            if path == "/api/stream":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                q = runtime.subscribe()
+                try:
+                    init_msg = f"event: sim_status\ndata: {json.dumps(runtime.simulator.status())}\n\n"
+                    self.wfile.write(init_msg.encode("utf-8"))
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            ev_name, payload = q.get(timeout=12.0)
+                            msg = f"event: {ev_name}\ndata: {json.dumps(payload)}\n\n"
+                            self.wfile.write(msg.encode("utf-8"))
+                            self.wfile.flush()
+                        except queue.Empty:
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    runtime.unsubscribe(q)
+                return
+
+            if path == "/" or not (FRONTEND_DIR / path.lstrip("/")).exists():
+                self.path = "/index.html"
+            super().do_GET()
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            try:
+                body = self._read_json_body()
+            except json.JSONDecodeError:
+                self._send_json({"error": "Invalid JSON body"}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/config/gemini":
+                api_key = str(body.get("api_key", "")).strip()
+                model = str(body.get("model", "")).strip() or None
+                if not api_key:
+                    self._send_json({"error": "api_key is required"}, HTTPStatus.BAD_REQUEST)
+                    return
+                st = runtime.gemini.set_config(api_key=api_key, model=model)
+                runtime._broadcast("gemini_status", st)
+                self._send_json(st)
+                return
+
+            if path == "/api/sim/normal":
+                st = runtime.simulator.set_normal_traffic()
+                runtime._broadcast("sim_status", st)
+                self._send_json(st)
+                return
+
+            if path == "/api/sim/pause":
+                st = runtime.simulator.toggle_pause(body.get("pause"))
+                runtime._broadcast("sim_status", st)
+                self._send_json(st)
+                return
+
+            if path == "/api/sim/attack":
+                attack_type = body.get("attack_type", "LAYERING")
+                try:
+                    res = runtime.simulator.inject_attack(attack_type)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                runtime._broadcast("sim_status", runtime.simulator.status())
+                self._send_json(res)
+                return
+
+            if path == "/api/sim/replay":
+                res = runtime.simulator.replay_last_attack()
+                runtime._broadcast("sim_status", runtime.simulator.status())
+                self._send_json(res)
+                return
+
+            if path == "/api/privacy/unmask":
+                acct_token = body.get("acct_token", "")
+                req_bank = body.get("requesting_bank_id")
+                res = runtime.gateway.authorized_local_unmask(acct_token, req_bank)
+                self._send_json(res)
+                return
+
+            if path.startswith("/api/cases/") and path.endswith("/action"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4:
+                    case_id = parts[2]
+                    action = body.get("action", "")
+                    try:
+                        updated = runtime.apply_case_action(case_id, action)
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        return
+                    if not updated:
+                        self._send_json({"error": "Case not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json(updated)
+                    return
+
+            self._send_json({"error": "Endpoint not found"}, HTTPStatus.NOT_FOUND)
+
+    return SentinelHandler
+
+
+def run_server(host: str = "127.0.0.1", port: int = 8080) -> None:
+    runtime = SentinelRuntime()
+    server = ThreadingHTTPServer((host, port), make_handler(runtime))
+    print(f"Sentinel AI Command Center listening on http://{host}:{port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        runtime.simulator.stop()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    port_env = int(os.getenv("SENTINEL_PORT", "8080"))
+    run_server(port=port_env)

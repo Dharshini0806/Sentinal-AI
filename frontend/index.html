@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sentinel AI — Cross-Bank Agentic Mule Intelligence</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Institutional Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 36 36" fill="none">
+            <path d="M18 3L5 8.5V17.5C5 25.5 10.6 31.8 18 34C25.4 31.8 31 25.5 31 17.5V8.5L18 3Z" stroke="#00E5FF" stroke-width="2" fill="rgba(0,229,255,0.08)"/>
+            <circle cx="18" cy="17" r="4.5" stroke="#00E5FF" stroke-width="1.8"/>
+            <path d="M18 8V12.5M18 21.5V26M9.5 17H13.5M22.5 17H26.5" stroke="#10B981" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">SENTINEL <span class="accent-cyan">AI</span></div>
+          <div class="brand-sub">FEDERATED ZERO-PII CROSS-BANK MULE INTELLIGENCE · INDIA RAILS</div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="geminiConfigBtn" class="privacy-pill gemini-pill" type="button" title="Configure Gemini API Key and Model">
+          <span class="dot-emerald" id="geminiDot"></span>
+          <span id="geminiStatusText">GEMINI: CHECKING</span>
+        </button>
+
+        <div class="privacy-toggle-wrap" title="Toggle between Zero-PII Consortium Tokens and Authorized Local Bank Unmasking">
+          <span class="privacy-label">Privacy Lens:</span>
+          <button id="privacyToggleBtn" class="privacy-pill zero-pii" type="button">
+            <span class="dot-emerald"></span>
+            <span id="privacyToggleText">Zero-PII Blind Tokens</span>
+          </button>
+        </div>
+
+        <div class="live-status-pill" id="sseStatusPill">
+          <span class="pulse-dot" id="ssePulseDot"></span>
+          <span id="sseStatusText">LIVE TELEMETRY</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Persistent Simulation Control Center -->
+    <section class="sim-control-bar" aria-label="Simulation Control Center">
+      <div class="sim-label">
+        <span class="sim-badge">SIMULATION CONTROL CENTER</span>
+        <span class="sim-mode-text" id="simModeBadge">MODE: NORMAL</span>
+      </div>
+      <div class="sim-buttons">
+        <button class="sim-btn btn-normal" data-sim="normal" type="button">
+          <span class="btn-dot emerald"></span>Normal Banking Traffic
+        </button>
+        <button class="sim-btn btn-attack-layering" data-sim="LAYERING" type="button">
+          <span class="btn-dot crimson"></span>Inject Layering Attack
+        </button>
+        <button class="sim-btn btn-attack-smurfing" data-sim="SMURFING" type="button">
+          <span class="btn-dot amber"></span>Inject Smurfing Attack
+        </button>
+        <button class="sim-btn btn-attack-synthetic" data-sim="SYNTHETIC_RING" type="button">
+          <span class="btn-dot violet"></span>Inject Synthetic Identity Ring
+        </button>
+        <button class="sim-btn btn-pause" id="pauseSimBtn" data-sim="pause" type="button">
+          <span class="btn-dot slate"></span>Pause Simulation
+        </button>
+        <button class="sim-btn btn-replay" data-sim="replay" type="button">
+          <span class="btn-dot cyan"></span>Replay Last Attack
+        </button>
+      </div>
+    </section>
+
+    <!-- Primary Navigation Tabs -->
+    <nav class="nav-tabs" aria-label="Workspace Navigation">
+      <button class="nav-tab active" data-view="command" type="button">
+        Command Center
+      </button>
+      <button class="nav-tab" data-view="graph" type="button">
+        Money-Flow Graph
+      </button>
+      <button class="nav-tab" data-view="cockpit" type="button">
+        Investigation Cockpit
+        <span class="nav-count" id="navCaseCount">0</span>
+      </button>
+      <button class="nav-tab" data-view="timeline" type="button">
+        Agent Timeline
+        <span class="nav-live-tag" id="navTimelinePulse">STREAM</span>
+      </button>
+      <button class="nav-tab" data-view="cases" type="button">
+        Cases &amp; STR Reports
+      </button>
+    </nav>
+
+    <!-- Main Workspace Views -->
+    <main class="workspace">
+      <!-- VIEW 1: Command Center -->
+      <section id="view-command" class="view-panel active">
+        <div class="kpi-ribbon">
+          <div class="kpi-card">
+            <div class="kpi-title">Consortium Volume Monitored</div>
+            <div class="kpi-value tabular" id="kpiVolume">₹0</div>
+            <div class="kpi-foot"><span class="cyan" id="kpiTxCount">0</span> cross-rail events</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-title">Active Mule Rings Flagged</div>
+            <div class="kpi-value tabular crimson" id="kpiRings">0</div>
+            <div class="kpi-foot">Cross-bank graph correlation</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-title">Mean Time to Detect</div>
+            <div class="kpi-value tabular emerald" id="kpiMttd">3.4s</div>
+            <div class="kpi-foot">Sub-settlement pre-cashout</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-title">Exposure Protected</div>
+            <div class="kpi-value tabular amber" id="kpiProtected">₹0</div>
+            <div class="kpi-foot">Consortium PND coverage</div>
+          </div>
+          <div class="kpi-card kpi-privacy">
+            <div class="kpi-title">Customer PII Exposed</div>
+            <div class="kpi-value tabular emerald">0 Fields</div>
+            <div class="kpi-foot">HMAC-SHA256 Blind Tokens Only</div>
+          </div>
+        </div>
+
+        <div class="command-grid">
+          <!-- Left: Consortium Bank Matrix + Active Alert Banner -->
+          <div class="panel-card">
+            <div class="panel-header">
+              <div>
+                <h2>Sovereign Consortium Nodes</h2>
+                <p class="panel-sub">Raw PII remains locked inside each bank's local vault</p>
+              </div>
+              <span class="badge badge-emerald">4 / 4 SYNCED</span>
+            </div>
+            <div id="bankMatrix" class="bank-matrix"></div>
+
+            <div class="panel-divider"></div>
+            <div class="panel-header compact">
+              <div>
+                <h3>Latest Autonomous Investigation</h3>
+                <p class="panel-sub">Click to open Investigation Cockpit or Agent Timeline</p>
+              </div>
+            </div>
+            <div id="latestCaseCard" class="latest-case-box"></div>
+          </div>
+
+          <!-- Right: Live Cross-Bank Transaction Stream -->
+          <div class="panel-card">
+            <div class="panel-header">
+              <div>
+                <h2>Live Cross-Bank Transaction Telemetry</h2>
+                <p class="panel-sub">Real-time UPI / IMPS / NEFT blind-token stream</p>
+              </div>
+              <div class="stream-legend">
+                <span class="legend-chip normal">Normal</span>
+                <span class="legend-chip attack">Adversarial Signal</span>
+              </div>
+            </div>
+            <div class="tx-table-wrap">
+              <table class="tx-table">
+                <thead>
+                  <tr>
+                    <th>Tx Token</th>
+                    <th>Route (Bank → Bank)</th>
+                    <th>Rail</th>
+                    <th>Amount</th>
+                    <th>Accounts (Blind / Revealed)</th>
+                    <th>Signal</th>
+                  </tr>
+                </thead>
+                <tbody id="liveTxBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: Interactive Money-Flow Graph -->
+      <section id="view-graph" class="view-panel">
+        <div class="graph-toolbar panel-card">
+          <div class="toolbar-left">
+            <label class="select-label" for="graphRingSelect">Active Subgraph:</label>
+            <select id="graphRingSelect" class="dark-select"></select>
+            <div class="playback-wrap">
+              <button id="graphPlayBtn" class="mini-btn cyan-outline" type="button">▶ Replay Flow</button>
+              <input id="graphTimeSlider" type="range" min="1" max="100" value="100" />
+              <span id="graphTimeLabel" class="tabular mono-sm">100%</span>
+            </div>
+          </div>
+          <div class="toolbar-right" id="graphHighlightBar">
+            <button class="graph-filter-btn active" data-gfilter="all" type="button">All Flows</button>
+            <button class="graph-filter-btn" data-gfilter="suspicious" type="button">Suspicious Paths</button>
+            <button class="graph-filter-btn" data-gfilter="fan" type="button">Fan-In / Fan-Out</button>
+            <button class="graph-filter-btn" data-gfilter="layering" type="button">Layering <span class="gf-count" id="gfLayerCnt">0</span></button>
+            <button class="graph-filter-btn" data-gfilter="smurfing" type="button">Smurfing <span class="gf-count" id="gfSmurfCnt">0</span></button>
+            <button class="graph-filter-btn" data-gfilter="circular" type="button">Circular <span class="gf-count" id="gfCycleCnt">0</span></button>
+          </div>
+        </div>
+
+        <div class="graph-layout">
+          <div class="panel-card graph-canvas-card">
+            <div class="graph-legend-strip">
+              <span><span class="legend-dot origin"></span> Origin/Feeder</span>
+              <span><span class="legend-dot mule"></span> Layering Hop</span>
+              <span><span class="legend-dot" style="background:var(--amber);"></span> Smurfing &lt;₹50k</span>
+              <span><span class="legend-dot" style="background:var(--violet);"></span> Circular Loop</span>
+              <span><span class="legend-dot exit"></span> Cash-Out Consolidator</span>
+            </div>
+            <svg id="moneyFlowSvg" class="money-flow-svg" viewBox="0 0 1000 540" preserveAspectRatio="xMidYMid meet"></svg>
+          </div>
+          <aside class="panel-card graph-inspector">
+            <div class="panel-header compact">
+              <div>
+                <h2>Node Intelligence Inspector</h2>
+                <p class="panel-sub">Risk · Bank · History · Centrality · Suspects · Agent XAI</p>
+              </div>
+            </div>
+            <div id="nodeInspectorContent" class="inspector-empty">
+              Click any account node in the Money-Flow Graph to inspect Risk, Bank metadata, History, Centrality, Connected Suspicious Accounts, and Agent Explanation.
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- VIEW 3: Investigation Cockpit + Confidence Meter + AI Reasoning Panel -->
+      <section id="view-cockpit" class="view-panel">
+        <div class="cockpit-top-bar panel-card">
+          <div class="cockpit-case-picker">
+            <label class="select-label" for="cockpitCaseSelect">Investigation Case:</label>
+            <select id="cockpitCaseSelect" class="dark-select"></select>
+            <span id="cockpitStatusBadge" class="badge badge-amber">OPEN</span>
+          </div>
+          <div class="hitl-actions">
+            <button id="btnApproveHold" class="action-btn btn-hold" type="button">Approve Consortium PND Hold</button>
+            <button id="btnFileStr" class="action-btn btn-str" type="button">File FIU-IND STR</button>
+            <button id="btnDismissCase" class="action-btn btn-dismiss" type="button">Dismiss False Positive</button>
+          </div>
+        </div>
+
+        <div class="cockpit-grid">
+          <!-- Left: Confidence Meter + Evidence Matrix -->
+          <div class="cockpit-left">
+            <div class="panel-card">
+              <div class="panel-header">
+                <div>
+                  <h2>Confidence Meter &amp; Score Decomposition</h2>
+                  <p class="panel-sub">Transparent weighted multi-agent calculation (no black-box score)</p>
+                </div>
+                <span id="confidenceTierBadge" class="badge badge-crimson">CRITICAL</span>
+              </div>
+
+              <div class="confidence-hero">
+                <div class="gauge-wrap">
+                  <svg class="confidence-gauge" viewBox="0 0 180 110">
+                    <path d="M 20 95 A 70 70 0 0 1 160 95" fill="none" stroke="#182438" stroke-width="14" stroke-linecap="round"/>
+                    <path id="confidenceArc" d="M 20 95 A 70 70 0 0 1 160 95" fill="none" stroke="#00E5FF" stroke-width="14" stroke-linecap="round" stroke-dasharray="220" stroke-dashoffset="220"/>
+                  </svg>
+                  <div class="gauge-center">
+                    <div class="gauge-score tabular" id="confidenceScoreValue">0.0</div>
+                    <div class="gauge-sub">/ 100 CONFIDENCE</div>
+                  </div>
+                </div>
+                <div class="confidence-formula-box">
+                  <div class="formula-label">Calculation Formula</div>
+                  <div class="formula-code mono-sm" id="confidenceFormulaText">—</div>
+                  <div class="stacked-bar" id="confidenceStackedBar"></div>
+                </div>
+              </div>
+
+              <div id="confidenceFactorsList" class="factors-list"></div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-header">
+                <div>
+                  <h2>Case Evidence &amp; Bank Hold Matrix</h2>
+                  <p class="panel-sub">Synchronized consortium containment state</p>
+                </div>
+              </div>
+              <div id="cockpitEvidenceSummary"></div>
+            </div>
+          </div>
+
+          <!-- Right: Cited AI Reasoning Panel -->
+          <div class="panel-card cockpit-right">
+            <div class="panel-header">
+              <div>
+                <h2>AI Reasoning Panel</h2>
+                <p class="panel-sub">Structured specialist insights &amp; counterfactual debate with mandatory citations</p>
+              </div>
+              <button id="jumpToTimelineBtn" class="mini-btn cyan-outline" type="button">Open Full Timeline →</button>
+            </div>
+            <div id="cockpitReasoningFeed" class="reasoning-feed"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: Agent Reasoning Timeline & Introspection -->
+      <section id="view-timeline" class="view-panel">
+        <div class="panel-card planner-path-card">
+          <div class="panel-header compact">
+            <div>
+              <h2>Agent Reasoning Timeline · Live SSE Swarm</h2>
+              <p class="panel-sub">Dynamic Orchestrator planning + live specialist thought steps streamed over Server-Sent Events</p>
+            </div>
+            <span class="badge badge-cyan" id="timelineInvId">SSE LIVE STREAM</span>
+          </div>
+          <div id="swarmRosterChain" class="swarm-roster-chain"></div>
+          <div class="spec-label" style="margin-top:10px;">Dynamic Planner Execution Sequence</div>
+          <div id="dynamicPathRibbon" class="dynamic-path-ribbon"></div>
+        </div>
+
+        <div class="timeline-grid">
+          <!-- Left: Vertical Connected Agent Reasoning Timeline -->
+          <div class="panel-card timeline-stream-card">
+            <div class="panel-header">
+              <div>
+                <h2>Agent Thought Steps (Live SSE)</h2>
+                <p class="panel-sub">Every step displays Agent Name, Goal, Evidence, Reasoning, Confidence &amp; Time Taken</p>
+              </div>
+              <span class="badge badge-emerald">SSE + 100% CITED</span>
+            </div>
+            <div id="agentTimelineStream" class="timeline-stream"></div>
+          </div>
+
+          <!-- Right: Agent Registry Spec Inspector / Shared Investigation Blackboard -->
+          <aside class="panel-card spec-inspector-card">
+            <div class="panel-header compact">
+              <div>
+                <h2 id="inspectorPanelTitle">Agent Spec &amp; Blackboard</h2>
+                <p class="panel-sub">Inspect Goal, Prompt, Schemas, Tools &amp; Shared Blackboard</p>
+              </div>
+              <div class="inspector-mode-tabs">
+                <button id="tabSpecInspector" class="mini-btn cyan-outline active" type="button">Agent Specs</button>
+                <button id="tabBlackboard" class="mini-btn emerald-outline" type="button">Blackboard</button>
+              </div>
+            </div>
+            <div id="specInspectorPane">
+              <div id="agentSelectorPills" class="agent-pills"></div>
+              <div id="agentSpecDetails" class="spec-details"></div>
+            </div>
+            <div id="blackboardPane" style="display:none;">
+              <div id="blackboardDetails" class="spec-details"></div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- VIEW 5: Cases & FIU-IND STR Investigation Reports -->
+      <section id="view-cases" class="view-panel">
+        <div class="cases-grid">
+          <div class="panel-card">
+            <div class="panel-header">
+              <div>
+                <h2>Fraud Case Management</h2>
+                <p class="panel-sub">Consortium-wide case lifecycle &amp; hold tracking</p>
+              </div>
+            </div>
+            <div id="casesTableContainer"></div>
+          </div>
+
+          <div class="panel-card str-viewer-card">
+            <div class="panel-header">
+              <div>
+                <h2>FIU-IND Investigation Report (STR)</h2>
+                <p class="panel-sub">Regulatory-ready Suspicious Transaction Report with Zero-PII tokens</p>
+              </div>
+              <div class="str-export-actions">
+                <button id="exportStrJsonBtn" class="mini-btn cyan-outline" type="button">Export JSON</button>
+                <button id="exportStrMdBtn" class="mini-btn emerald-outline" type="button">Download MD</button>
+                <button id="printStrBtn" class="mini-btn slate-outline" type="button">Print / PDF</button>
+              </div>
+            </div>
+            <div id="strReportPreview" class="str-report-preview"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="geminiModal" class="modal-backdrop" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="geminiModalTitle">
+    <div class="modal-card">
+      <div class="panel-header compact">
+        <div>
+          <h2 id="geminiModalTitle">Configure Gemini Reasoning Engine</h2>
+          <p class="panel-sub">Phase 2 uses Gemini for dynamic planning, tool calling, and structured JSON reasoning</p>
+        </div>
+        <button id="closeGeminiModal" class="mini-btn slate-outline" type="button">Close</button>
+      </div>
+      <div class="modal-body">
+        <label class="select-label" for="geminiKeyInput">Gemini API Key</label>
+        <input id="geminiKeyInput" class="dark-input" type="password" placeholder="AIza..." autocomplete="off" />
+        <label class="select-label" for="geminiModelInput" style="margin-top:10px; display:block;">Gemini Model</label>
+        <select id="geminiModelInput" class="dark-select" style="width:100%; margin-top:4px;">
+          <option value="gemini-2.5-flash">gemini-2.5-flash (Recommended — Low Latency)</option>
+          <option value="gemini-2.5-pro">gemini-2.5-pro (Deep Forensic Reasoning)</option>
+        </select>
+        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:14px;">
+          <button id="saveGeminiConfigBtn" class="action-btn btn-str" type="button">Activate Gemini Engine</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
