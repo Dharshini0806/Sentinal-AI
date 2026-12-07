@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import threading
+import time
 from typing import Any, Callable
 
 import requests
@@ -95,6 +97,7 @@ class GeminiAgentClient:
         post_fn: Callable[..., Any] | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        self._explicit_empty = api_key is not None and not api_key.strip()
         self._runtime_api_key = (api_key or "").strip()
         self._runtime_model = (model or "").strip()
         self._post_fn = post_fn or requests.post
@@ -102,13 +105,16 @@ class GeminiAgentClient:
     def set_config(self, api_key: str, model: str | None = None) -> dict[str, Any]:
         with self._lock:
             self._runtime_api_key = api_key.strip()
+            self._explicit_empty = not bool(self._runtime_api_key)
             if model and model.strip():
                 self._runtime_model = model.strip()
             return self.status()
 
     def _resolve_key_and_model(self) -> tuple[str, str, str]:
         with self._lock:
-            model = self._runtime_model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+            model = self._runtime_model or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+            if self._explicit_empty:
+                return "", model, "none"
             if self._runtime_api_key:
                 return self._runtime_api_key, model, "runtime"
             env_key = os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
@@ -135,14 +141,26 @@ class GeminiAgentClient:
                 "Set GEMINI_API_KEY in environment or configure it via the Gemini Engine modal."
             )
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-        try:
-            resp = self._post_fn(url, json=body, timeout=25)
-        except Exception as exc:
-            raise GeminiRuntimeError(f"Gemini HTTP request failed: {exc}") from exc
+        resp = None
+        for attempt in range(4):
+            try:
+                resp = self._post_fn(url, json=body, timeout=30)
+            except Exception as exc:
+                safe_msg = str(exc).replace(api_key, "***")
+                raise GeminiRuntimeError(f"Gemini HTTP request failed: {safe_msg}") from exc
 
-        if not getattr(resp, "ok", False):
-            detail = getattr(resp, "text", "")[:400]
-            raise GeminiRuntimeError(f"Gemini API error ({getattr(resp, 'status_code', 'unknown')}): {detail}")
+            status_code = getattr(resp, "status_code", 0)
+            if getattr(resp, "ok", False):
+                break
+
+            detail = getattr(resp, "text", "")[:500].replace(api_key, "***")
+            if status_code in (429, 503) and attempt < 3:
+                match = re.search(r"retry(?:Delay| in)\s*[:\"]*\s*([0-9]+(?:\.[0-9]+)?)s", detail, re.IGNORECASE)
+                delay = float(match.group(1)) + 1.5 if match else (12.0 * (attempt + 1))
+                delay = max(3.0, min(delay, 45.0))
+                time.sleep(delay)
+                continue
+            raise GeminiRuntimeError(f"Gemini API error ({status_code or 'unknown'}): {detail}")
 
         data = resp.json()
         candidates = data.get("candidates") or []
@@ -232,8 +250,8 @@ class GeminiAgentClient:
         tool_logs: list[dict[str, Any]] = []
         decls = to_function_declarations(spec.tools)
 
-        # Phase A: Mandatory Gemini Tool-Calling Loop (mode=ANY on Turn 1, mode=AUTO up to 5 turns)
-        for turn_idx in range(5):
+        # Phase A: Mandatory Gemini Tool-Calling Loop (mode=ANY on Turn 1, mode=AUTO on Turn 2 if chaining)
+        for turn_idx in range(2):
             fc_mode = "ANY" if turn_idx == 0 else "AUTO"
             tool_body = {
                 "systemInstruction": {"parts": [{"text": system_text}]},
