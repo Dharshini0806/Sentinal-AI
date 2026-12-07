@@ -217,6 +217,7 @@ class FraudCase:
     summary: str
     timeline_steps: list[TimelineStep] = field(default_factory=list)
     blackboard: dict[str, Any] = field(default_factory=dict)
+    debate_session: dict[str, Any] = field(default_factory=dict)
     str_report: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -238,5 +239,6 @@ class FraudCase:
             "summary": self.summary,
             "timeline_steps": [s.to_dict() for s in self.timeline_steps],
             "blackboard": self.blackboard,
+            "debate_session": self.debate_session,
             "str_report": self.str_report,
         }

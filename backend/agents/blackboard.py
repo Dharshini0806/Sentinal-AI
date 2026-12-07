@@ -44,6 +44,7 @@ class InvestigationBlackboard:
         self.open_challenges: list[dict[str, Any]] = []
         self.resolved_challenges: list[dict[str, Any]] = []
         self.confidence_breakdown: dict[str, Any] | None = None
+        self.debate_session: dict[str, Any] | None = None
 
         # Canonical registry of valid verifiable evidence references inside this ring
         self.valid_refs: dict[str, EvidenceCitation] = self._build_valid_evidence_index()
@@ -274,5 +275,6 @@ class InvestigationBlackboard:
                 "resolved_challenges": self.resolved_challenges,
                 "planner_history": self.planner_history,
                 "messages": [m.to_dict() for m in self.messages],
+                "debate_session": self.debate_session,
                 "valid_evidence_count": len(self.valid_refs),
             }

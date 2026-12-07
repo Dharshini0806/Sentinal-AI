@@ -11,12 +11,13 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend.agents.blackboard import InvestigationBlackboard
+from backend.agents.debate import DebateSession
 from backend.agents.gemini_runtime import GeminiAgentClient, GeminiRuntimeError
 from backend.agents.orchestrator import DynamicAgentOrchestrator
 from backend.agents.registry import AGENT_SPECS
 from backend.agents.tools import execute_agent_tool
 from backend.graph_engine import TemporalGraphEngine
-from backend.models import LocalAccountRecord
+from backend.models import EvidenceCitation, LocalAccountRecord
 from backend.privacy_gateway import SovereignPrivacyGateway
 from backend.simulator import ConsortiumSimulator
 
@@ -323,6 +324,11 @@ class TestSentinelPhase2(unittest.TestCase):
         self.assertEqual(len(conf_steps), 1)
         self.assertIsNotNone(conf_steps[0].confidence_score)
 
+        # DebateSession populated on both FraudCase and Blackboard
+        self.assertEqual(case.debate_session["status"], "CONVERGED")
+        self.assertGreaterEqual(case.debate_session["submission_count"], 6)
+        self.assertIn("AGENT_ORCH", case.debate_session["participating_agents"])
+
     def test_all_seven_deterministic_tools_and_no_raw_metrics_leaked_to_prompt(self) -> None:
         gw = SovereignPrivacyGateway()
         graph = TemporalGraphEngine()
@@ -436,6 +442,142 @@ class TestSentinelPhase2(unittest.TestCase):
         self.assertTrue(details["risk"]["fan_in_hub"])
         self.assertGreaterEqual(len(details["history"]), 3)
         self.assertGreaterEqual(len(details["connected_suspicious_accounts"]), 2)
+
+    def test_debate_session_validation_and_orchestrator_collection(self) -> None:
+        cite1 = EvidenceCitation(type="tx_token", ref_id="bt_utr_abc123", label="IMPS Hop", value="₹2,60,000")
+        cite2 = EvidenceCitation(type="device_token", ref_id="bt_dev_xyz789", label="Shared Device", value="3 banks")
+
+        ds = DebateSession(investigation_id="INV-DEB-1", ring_id="RING-DEB-1", topic="Layering vs Merchant Settlement")
+
+        # Validation guards
+        with self.assertRaises(ValueError):
+            ds.submit_argument(agent_id="AGENT_ID", agent_name="Identity", claim="", evidence=[cite2], confidence=80, reasoning="ok")
+        with self.assertRaises(ValueError):
+            ds.submit_argument(agent_id="AGENT_ID", agent_name="Identity", claim="Shared device", evidence=[], confidence=80, reasoning="ok")
+        with self.assertRaises(ValueError):
+            ds.submit_argument(agent_id="AGENT_ID", agent_name="Identity", claim="Shared device", evidence=[cite2], confidence=120, reasoning="ok")
+        with self.assertRaises(ValueError):
+            ds.submit_argument(agent_id="AGENT_ID", agent_name="Identity", claim="Shared device", evidence=[cite2], confidence=80, reasoning="")
+
+        ds.submit_argument(
+            agent_id="AGENT_ID",
+            agent_name="Identity Intelligence Agent",
+            claim="Same blind device controls 3 banks",
+            evidence=[cite2],
+            confidence=89.0,
+            reasoning="Shared device collision across 3 banks.",
+            stance="SUPPORT_FRAUD",
+            round_num=1,
+        )
+        ds.submit_argument(
+            agent_id="AGENT_RISK",
+            agent_name="Risk Assessment Agent",
+            claim="Check merchant settlement possibility",
+            evidence=[cite1],
+            confidence=72.0,
+            reasoning="High velocity needs MCC verification.",
+            stance="CHALLENGE_BENIGN",
+            round_num=1,
+        )
+        ds.submit_argument(
+            agent_id="AGENT_TX",
+            agent_name="Transaction Intelligence Agent",
+            claim="Zero merchant MCC overlap confirmed",
+            evidence=[cite1],
+            confidence=93.0,
+            reasoning="merchant_mcc_count=0 and 96% pass-through in 42s.",
+            stance="REBUTTAL",
+            round_num=2,
+        )
+
+        collected = ds.collect_all_responses()
+        self.assertEqual(set(collected.keys()), {"AGENT_ID", "AGENT_RISK", "AGENT_TX"})
+        verdict = ds.collect_and_synthesize(
+            orchestrator_claim="Layering ring confirmed across 3 banks",
+            orchestrator_evidence=[cite1, cite2],
+            orchestrator_confidence=91.5,
+            orchestrator_reasoning="Rebuttal resolved merchant challenge; consensus achieved.",
+        )
+        self.assertEqual(ds.status, "CONVERGED")
+        self.assertEqual(verdict["final_orchestrator_confidence"], 91.5)
+        self.assertEqual(verdict["mean_specialist_confidence"], 84.7)
+        self.assertEqual(verdict["confidence_spread"], 21.0)
+        self.assertIn("AGENT_TX", verdict["collected_responses"])
+
+        # Unresolved challenge -> DISPUTED
+        ds_disp = DebateSession(investigation_id="INV-DEB-2", ring_id="RING-DEB-2", topic="Disputed case")
+        ds_disp.submit_argument(
+            agent_id="AGENT_RISK",
+            agent_name="Risk Agent",
+            claim="Benign payroll possible",
+            evidence=[cite1],
+            confidence=55.0,
+            reasoning="Needs rebuttal.",
+            stance="CHALLENGE_BENIGN",
+        )
+        ds_disp.collect_and_synthesize(
+            orchestrator_claim="Hold pending verification",
+            orchestrator_evidence=[cite1],
+            orchestrator_confidence=55.0,
+            orchestrator_reasoning="Unresolved challenge remains.",
+        )
+        self.assertEqual(ds_disp.status, "DISPUTED")
+
+    def test_orchestrator_runs_gemini_debate_session_and_collects_responses(self) -> None:
+        gw = SovereignPrivacyGateway()
+        graph = TemporalGraphEngine()
+        triggers: list[dict] = []
+        sim = ConsortiumSimulator(gw, lambda ev: triggers.append(t) if (t := graph.ingest(ev)) else None)
+        sim.inject_attack("LAYERING")
+        deadline = time.time() + 5.0
+        while not triggers and time.time() < deadline:
+            time.sleep(0.05)
+        time.sleep(1.0)
+        trigger = triggers[0]
+        bb = InvestigationBlackboard(
+            investigation_id="INV-DEBATE-RUN",
+            ring_id=trigger["ring_id"],
+            dominant_signal=trigger["dominant_signal"],
+            trigger_tx_token=trigger["trigger_tx_token"],
+            forensics=graph.compute_ring_forensics(trigger["ring_id"]),
+            graph_engine=graph,
+        )
+
+        def debate_stub_post(url: str, json: dict, timeout: int = 25):
+            sys_txt = json["systemInstruction"]["parts"][0]["text"]
+            ref_id = trigger["trigger_tx_token"]
+            conf_by_agent = {
+                "Identity Intelligence Agent": 84.0,
+                "Transaction Intelligence Agent": 92.0,
+                "Network Graph Intelligence Agent": 95.0,
+                "Risk Assessment Agent": 90.0,
+                "Explainability Agent": 91.0,
+            }
+            agent_label = next((k for k in conf_by_agent if k in sys_txt), "Specialist")
+            payload = {
+                "claim": f"{agent_label} confirms cross-bank layering signal",
+                "evidence": [{"ref_id": ref_id, "label": "Trigger Tx", "value": "Cross-bank hop"}],
+                "confidence": conf_by_agent.get(agent_label, 85.0),
+                "reasoning": f"Grounded assessment from {agent_label} citing {ref_id}.",
+                "stance": "SUPPORT_FRAUD",
+            }
+            return _StubResp({"candidates": [{"content": {"parts": [{"text": json_dumps(payload)}]}}] })
+
+        client = GeminiAgentClient(api_key="stub-key", post_fn=debate_stub_post)
+        orch = DynamicAgentOrchestrator(graph_engine=graph, gemini_client=client, step_delay_sec=0.0)
+        session = orch.run_debate_session(bb, topic="Verify cross-bank layering liability")
+
+        self.assertEqual(session.status, "CONVERGED")
+        self.assertEqual(len(session.submissions), 6)  # 5 specialists + 1 orchestrator synthesis
+        collected = session.orchestrator_verdict["collected_responses"]
+        self.assertEqual(set(collected.keys()), {"AGENT_ID", "AGENT_TX", "AGENT_GRAPH", "AGENT_RISK", "AGENT_XAI"})
+        for aid, sub in collected.items():
+            self.assertIn("claim", sub)
+            self.assertGreaterEqual(len(sub["evidence"]), 1)
+            self.assertGreater(sub["confidence"], 0.0)
+            self.assertTrue(len(sub["reasoning"]) > 10)
+        self.assertIsNotNone(bb.debate_session)
+        self.assertEqual(bb.debate_session["status"], "CONVERGED")
 
 
 def json_dumps(obj: dict) -> str:

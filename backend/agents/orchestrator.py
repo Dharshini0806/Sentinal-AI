@@ -7,6 +7,7 @@ import uuid
 from typing import Any, Callable
 
 from backend.agents.blackboard import InvestigationBlackboard
+from backend.agents.debate import DebateSession
 from backend.agents.gemini_runtime import (
     GeminiAgentClient,
     GeminiConfigError,
@@ -123,6 +124,14 @@ class DynamicAgentOrchestrator:
 
         orch_spec = AGENT_SPECS["AGENT_ORCH"]
         final_containment_tier = "RECOMMEND_PND_HOLD"
+        debate_session = DebateSession(
+            investigation_id=inv_id,
+            ring_id=ring_id,
+            topic=f"Cross-bank fraud liability and containment for {ring_id} ({dominant_signal})",
+        )
+        debate_round = 1
+        last_plan_cites: list[EvidenceCitation] = [trigger_cite]
+        last_plan_rationale = "Orchestrator collected specialist debate submissions."
 
         try:
             # Dynamic Gemini Planning Loop (up to 12 adaptive steps)
@@ -137,6 +146,8 @@ class DynamicAgentOrchestrator:
                 final_containment_tier = plan_json.get("containment_tier", final_containment_tier)
                 is_done = bool(plan_json.get("investigation_complete"))
                 curr_conf = (blackboard.confidence_breakdown or {}).get("final_score")
+                last_plan_cites = plan_cites
+                last_plan_rationale = rationale
 
                 blackboard.planner_history.append(plan_json)
                 blackboard.post_message(
@@ -259,6 +270,30 @@ class DynamicAgentOrchestrator:
                     evidence_references=agent_cites,
                 )
 
+                # Record agent's structured submission into DebateSession
+                debate_stance = (
+                    "REBUTTAL"
+                    if step_type == "REBUTTAL"
+                    else ("CHALLENGE_BENIGN" if step_type == "CHALLENGE" else "SUPPORT_FRAUD")
+                )
+                debate_conf = (
+                    step_conf
+                    if step_conf is not None
+                    else float((blackboard.confidence_breakdown or {}).get("final_score", 75.0))
+                )
+                debate_session.submit_argument(
+                    agent_id=next_agent,
+                    agent_name=spec.name,
+                    claim=title,
+                    evidence=agent_cites,
+                    confidence=debate_conf,
+                    reasoning=agent_json.get("reasoning", ""),
+                    stance=debate_stance,
+                    round_num=debate_round,
+                )
+                if step_type in ("CHALLENGE", "REBUTTAL"):
+                    debate_round += 1
+
                 self._emit_step(
                     steps,
                     blackboard,
@@ -283,6 +318,21 @@ class DynamicAgentOrchestrator:
                         execution_mode="GEMINI_STRUCTURED",
                     ),
                 )
+
+            if debate_session.submissions:
+                final_conf_val = float(
+                    (blackboard.confidence_breakdown or {}).get(
+                        "final_score",
+                        blackboard.agent_outputs.get("AGENT_RISK", {}).get("final_score", 80.0),
+                    )
+                )
+                debate_session.collect_and_synthesize(
+                    orchestrator_claim=f"Consortium verdict: {final_containment_tier}",
+                    orchestrator_evidence=last_plan_cites,
+                    orchestrator_confidence=final_conf_val,
+                    orchestrator_reasoning=last_plan_rationale,
+                )
+                blackboard.debate_session = debate_session.to_dict()
 
             blackboard.status = "COMPLETED"
             return self._build_completed_case(
@@ -408,6 +458,7 @@ class DynamicAgentOrchestrator:
             summary=executive_rationale,
             timeline_steps=steps,
             blackboard=blackboard.to_dict(),
+            debate_session=blackboard.debate_session or {},
             str_report=str_report,
         )
         if self.on_case_updated:
@@ -457,6 +508,54 @@ class DynamicAgentOrchestrator:
         if self.on_case_updated:
             self.on_case_updated(case)
         return case
+
+    def run_debate_session(
+        self,
+        blackboard: InvestigationBlackboard,
+        *,
+        topic: str | None = None,
+        agent_ids: list[str] | None = None,
+        round_num: int = 1,
+    ) -> DebateSession:
+        """Executes a structured DebateSession where each specialist submits claim/evidence/confidence/reasoning and Orchestrator collects all responses."""
+        participants = agent_ids or ["AGENT_ID", "AGENT_TX", "AGENT_GRAPH", "AGENT_RISK", "AGENT_XAI"]
+        debate = DebateSession(
+            investigation_id=blackboard.investigation_id,
+            ring_id=blackboard.ring_id,
+            topic=topic or f"Multi-agent fraud consensus for {blackboard.ring_id}",
+        )
+        for aid in participants:
+            spec = AGENT_SPECS[aid]
+            arg = self.gemini.run_debate_argument(
+                spec,
+                blackboard,
+                debate,
+                round_num=round_num,
+            )
+            blackboard.post_message(
+                from_agent=aid,
+                to_agent="AGENT_ORCH",
+                message_type="DEBATE_SUBMISSION",
+                summary=f"[{arg.stance} | {arg.confidence}/100] {arg.claim}",
+                structured_payload=arg.to_dict(),
+                evidence_references=arg.evidence,
+            )
+
+        collected = debate.collect_all_responses()
+        confs = [v["confidence"] for v in collected.values()]
+        mean_conf = round(sum(confs) / len(confs), 1) if confs else 0.0
+        orch_cites = self._pick_valid_citations(blackboard, list(blackboard.valid_refs.values())[:1])
+        debate.collect_and_synthesize(
+            orchestrator_claim=f"Orchestrator collected {len(collected)} specialist submissions on {blackboard.ring_id}",
+            orchestrator_evidence=orch_cites,
+            orchestrator_confidence=mean_conf,
+            orchestrator_reasoning=(
+                f"Collected structured debate responses from {', '.join(sorted(collected.keys()))} "
+                f"with mean specialist confidence {mean_conf}/100."
+            ),
+        )
+        blackboard.debate_session = debate.to_dict()
+        return debate
 
     @staticmethod
     def _extract_step_confidence(

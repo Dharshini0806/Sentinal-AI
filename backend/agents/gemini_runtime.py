@@ -16,6 +16,7 @@ from typing import Any, Callable
 import requests
 
 from backend.agents.blackboard import InvestigationBlackboard
+from backend.agents.debate import DEBATE_ARGUMENT_OUTPUT_SCHEMA, DebateArgument, DebateSession
 from backend.agents.tools import execute_agent_tool
 from backend.models import AgentSpec, EvidenceCitation
 
@@ -313,6 +314,63 @@ class GeminiAgentClient:
         )
         return parsed, citations, tool_logs
 
+    def run_debate_argument(
+        self,
+        spec: AgentSpec,
+        blackboard: InvestigationBlackboard,
+        debate_session: DebateSession,
+        *,
+        round_num: int = 1,
+        stance_hint: str | None = None,
+    ) -> DebateArgument:
+        """Invokes Gemini for an agent's structured debate submission (claim, evidence, confidence, reasoning)."""
+        ctx = blackboard.to_prompt_context()
+        system_text = (
+            f"{spec.system_prompt}\n\nGoal: {spec.goal}\n\n"
+            "You are participating in a formal multi-agent DebateSession. Submit your claim, grounded evidence, "
+            "confidence (0-100), reasoning, and stance strictly as JSON."
+        )
+        user_prompt = (
+            f"DEBATE_TOPIC: {debate_session.topic}\n"
+            f"ROUND: {round_num}\n"
+            f"{f'SUGGESTED_STANCE: {stance_hint}' if stance_hint else ''}\n"
+            "Inspect the Blackboard & prior debate submissions below. Cite exact ref_id values from "
+            "valid_evidence_catalog in `evidence`.\n\n"
+            f"BLACKBOARD_STATE:\n{json.dumps(ctx, indent=2)}\n\n"
+            f"CURRENT_DEBATE_SUBMISSIONS:\n{json.dumps(debate_session.to_dict()['submissions'], indent=2)}"
+        )
+        body = {
+            "systemInstruction": {"parts": [{"text": system_text}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {
+                "temperature": 0.15,
+                "responseMimeType": "application/json",
+                "responseSchema": to_gemini_response_schema(DEBATE_ARGUMENT_OUTPUT_SCHEMA),
+            },
+        }
+        candidate = self._call_generate_content(body)
+        parsed = self._extract_json_text(candidate)
+        validate_required_fields(parsed, DEBATE_ARGUMENT_OUTPUT_SCHEMA)
+        grounded_evidence = self._ground_with_repair(
+            system_text=system_text,
+            original_contents=body["contents"],
+            candidate=candidate,
+            parsed=parsed,
+            schema=DEBATE_ARGUMENT_OUTPUT_SCHEMA,
+            blackboard=blackboard,
+            evidence_key="evidence",
+        )
+        return debate_session.submit_argument(
+            agent_id=spec.agent_id,
+            agent_name=spec.name,
+            claim=parsed["claim"],
+            evidence=grounded_evidence,
+            confidence=float(parsed["confidence"]),
+            reasoning=parsed["reasoning"],
+            stance=parsed.get("stance", "SUPPORT_FRAUD"),
+            round_num=round_num,
+        )
+
     def _ground_with_repair(
         self,
         *,
@@ -322,9 +380,10 @@ class GeminiAgentClient:
         parsed: dict[str, Any],
         schema: dict[str, Any],
         blackboard: InvestigationBlackboard,
+        evidence_key: str = "evidence_references",
     ) -> list[EvidenceCitation]:
         try:
-            return blackboard.verify_evidence_references(parsed.get("evidence_references"))
+            return blackboard.verify_evidence_references(parsed.get(evidence_key))
         except ValueError:
             # Ask Gemini once to cite exact ref_ids from valid_evidence_catalog
             repair_contents = list(original_contents) + [
@@ -334,8 +393,8 @@ class GeminiAgentClient:
                     "parts": [
                         {
                             "text": (
-                                "Your previous JSON did not include a valid ref_id from valid_evidence_catalog. "
-                                "Re-emit the exact JSON with evidence_references[].ref_id copied verbatim from "
+                                f"Your previous JSON did not include a valid ref_id from valid_evidence_catalog in `{evidence_key}`. "
+                                f"Re-emit the exact JSON with {evidence_key}[].ref_id copied verbatim from "
                                 f"valid_evidence_catalog:\n{json.dumps(blackboard.available_evidence_catalog())}"
                             )
                         }
@@ -355,4 +414,4 @@ class GeminiAgentClient:
             repaired_json = self._extract_json_text(repaired_cand)
             validate_required_fields(repaired_json, schema)
             parsed.update(repaired_json)
-            return blackboard.verify_evidence_references(parsed.get("evidence_references"))
+            return blackboard.verify_evidence_references(parsed.get(evidence_key))
