@@ -1,28 +1,210 @@
-# Sentinel AI — Federated Cross-Bank Agentic Mule Intelligence
+# Sentinel AI
+### Privacy-Preserving Federated Multi-Agent Platform for Cross-Bank Mule Account Detection
 
-**Track:** FinTech & Secure Banking (India Real-Time Rails: UPI / IMPS / NEFT & FIU-IND STR)
+![Python](https://img.shields.io/badge/Python-3.11-blue)
+![FastAPI](https://img.shields.io/badge/FastAPI-Backend-green)
+![React](https://img.shields.io/badge/React-Frontend-61DAFB)
+![License](https://img.shields.io/badge/License-MIT-orange)
+![Status](https://img.shields.io/badge/Status-Hackathon%20Prototype-success)
 
-Sentinel AI is an agentic fraud investigation platform enabling competing banks to collaboratively detect cross-bank mule networks in real time **without exposing raw customer PII**.
+---
 
-## Phase 2 Multi-Agent Intelligence Architecture
-- **Real Gemini Reasoning:** Every specialist agent and the Decision Orchestrator run on **Gemini (`gemini-2.5-flash` / `gemini-2.5-pro`)** using function calling (`tools`) and strict structured JSON outputs (`responseMimeType: "application/json"` + `responseSchema`). No hardcoded or simulated reasoning.
-- **6 Self-Describing Agents:** Each agent exposes its **Goal**, **System Prompt**, **Input Schema**, **Output Schema**, and **Tool List** via `/api/agents` and the UI **Agent Spec Inspector**.
-- **Shared Investigation Blackboard:** All agents communicate exclusively via `InvestigationBlackboard` (`backend/agents/blackboard.py`), posting `PLAN_DISPATCH`, `TOOL_OBSERVATION`, `AGENT_FINDING`, `CHALLENGE`, `REBUTTAL`, and `CONFIDENCE_VERDICT` messages.
-- **Dynamic Planning Orchestrator:** `AGENT_ORCH` inspects the live Blackboard and dynamically selects the next specialist or challenge step.
-- **Mandatory Evidence Grounding:** Every reasoning step and Blackboard message validates `evidence_references` against real `tx_token`, `acct_token`, `device_token`, or `graph_metric` IDs.
+## Overview
 
-## Quick Start
+Sentinel AI is a privacy-preserving fraud intelligence platform designed to detect cross-bank mule account networks without exposing sensitive customer information.
 
-```bash
-cd /home/dharshini/.gemini/antigravity/scratch/sentinel-ai
-export GEMINI_API_KEY="your-gemini-api-key"
-python3 -m backend.server
+Traditional fraud detection systems operate within a single financial institution, making it difficult to identify fraudsters who distribute transactions across multiple banks. Sentinel AI enables secure collaboration through federated intelligence while ensuring that raw customer data never leaves participating banks.
+
+The platform combines multi-agent AI reasoning, explainable AI, graph-based relationship analysis, and privacy-preserving data sharing to assist investigators in identifying suspicious financial networks.
+
+---
+
+## Problem Statement
+
+Financial fraud involving mule accounts has become increasingly sophisticated. Criminals spread transactions across multiple financial institutions, making individual bank investigations ineffective.
+
+Current challenges include:
+
+- Limited visibility across institutions
+- Privacy regulations restricting customer data sharing
+- Slow manual investigations
+- Lack of explainable fraud reasoning
+- Difficulty detecting coordinated mule networks
+
+Sentinel AI addresses these challenges through collaborative AI-powered investigation while maintaining customer privacy.
+
+---
+
+# Key Features
+
+- Federated cross-bank fraud intelligence
+- Privacy-preserving collaboration
+- Multi-agent AI investigation workflow
+- Graph-based transaction analysis
+- Explainable AI reasoning
+- Risk scoring for suspicious accounts
+- Interactive investigation dashboard
+- REST API architecture
+- Modular backend design
+
+---
+
+# System Architecture
+
+```
+                  ┌────────────────────┐
+                  │   Bank A           │
+                  └────────┬───────────┘
+                           │
+                  Privacy-Preserving
+                     Intelligence
+                           │
+                  ┌────────▼───────────┐
+                  │    Sentinel AI     │
+                  │ Multi-Agent Engine │
+                  └────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+ Decision Agent     Risk Agent        Explanation Agent
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+                  Investigation Dashboard
+                           │
+                    Fraud Investigator
 ```
 
-Open `http://127.0.0.1:8080` in your browser. You can also configure or update your Gemini API Key directly from the **Configure Gemini Key** button in the top bar.
+---
 
-## Run Automated Tests
+# Technology Stack
+
+## Backend
+
+- Python
+- FastAPI
+- Pydantic
+
+## Frontend
+
+- React
+- JavaScript
+- HTML
+- CSS
+
+## AI Components
+
+- Multi-Agent Architecture
+- Explainable AI
+- Graph Reasoning
+- Federated Intelligence
+
+---
+
+# Repository Structure
+
+```
+Sentinel-AI
+│
+├── backend/
+│   ├── api/
+│   ├── agents/
+│   ├── models/
+│   └── services/
+│
+├── frontend/
+│   ├── src/
+│   ├── public/
+│   └── components/
+│
+├── tests/
+│
+├── README.md
+└── .gitignore
+```
+
+---
+
+# Getting Started
+
+## Clone Repository
 
 ```bash
-python3 tests/test_sentinel.py
+git clone https://github.com/Dharshini0806/Sentinel-AI.git
+cd Sentinel-AI
 ```
+
+---
+
+## Backend Setup
+
+```bash
+cd backend
+
+python -m venv venv
+
+source venv/bin/activate
+
+pip install -r requirements.txt
+
+uvicorn main:app --reload
+```
+
+---
+
+## Frontend Setup
+
+```bash
+cd frontend
+
+npm install
+
+npm start
+```
+
+---
+
+# Project Workflow
+
+1. Transaction data is received.
+2. Privacy-preserving features are extracted.
+3. AI agents collaboratively analyze suspicious activity.
+4. Graph relationships between accounts are constructed.
+5. Risk scores are generated.
+6. Explainable reasoning is produced.
+7. Investigators receive actionable insights.
+
+---
+
+# Future Enhancements
+
+- Real-time streaming analysis
+- Federated Learning integration
+- Graph Neural Networks
+- LLM-assisted investigation reports
+- Blockchain audit logging
+- Production deployment on Kubernetes
+
+---
+
+# Team
+**Tech Snippers**
+ 1.Dharshini K
+ 2.Nagasundhari A
+ 3.Priya P
+ 4.Hemalatha S
+
+
+Hackathon Project
+
+---
+
+# License
+
+This project is released under the MIT License.
+
+---
+
+# Acknowledgements
+
+Built as a hackathon prototype exploring privacy-preserving AI techniques for secure financial fraud detection.
