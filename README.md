@@ -53,7 +53,8 @@ Sentinel AI addresses these challenges through collaborative AI-powered investig
 
 ```
                   ┌────────────────────┐
-                  │   Bank A           │
+                  │   Bank A,BankB
+                     Bank C            │
                   └────────┬───────────┘
                            │
                   Privacy-Preserving
