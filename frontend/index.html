@@ -226,23 +226,57 @@
         </div>
       </section>
 
-      <!-- VIEW 3: Investigation Cockpit + Confidence Meter + AI Reasoning Panel -->
+      <!-- VIEW 3: Investigation Cockpit + Confidence Meter + Explainability View -->
       <section id="view-cockpit" class="view-panel">
         <div class="cockpit-top-bar panel-card">
           <div class="cockpit-case-picker">
             <label class="select-label" for="cockpitCaseSelect">Investigation Case:</label>
             <select id="cockpitCaseSelect" class="dark-select"></select>
             <span id="cockpitStatusBadge" class="badge badge-amber">OPEN</span>
+            <span id="cockpitQueueBadge" class="badge badge-cyan">ACTIVE</span>
           </div>
           <div class="hitl-actions">
-            <button id="btnApproveHold" class="action-btn btn-hold" type="button">Approve Consortium PND Hold</button>
-            <button id="btnFileStr" class="action-btn btn-str" type="button">File FIU-IND STR</button>
-            <button id="btnDismissCase" class="action-btn btn-dismiss" type="button">Dismiss False Positive</button>
+            <button id="btnFreezeRecommended" class="action-btn btn-hold" data-case-action="FREEZE_RECOMMENDED" type="button">Freeze Recommended</button>
+            <button id="btnEscalateCase" class="action-btn btn-escalate" data-case-action="ESCALATE" type="button">Escalate</button>
+            <button id="btnFalsePositive" class="action-btn btn-dismiss" data-case-action="MARK_FALSE_POSITIVE" type="button">Mark False Positive</button>
+            <button id="btnRequestEvidence" class="action-btn btn-evidence" data-case-action="REQUEST_MORE_EVIDENCE" type="button">Request More Evidence</button>
+            <button id="btnCloseInvestigation" class="action-btn btn-close-case" data-case-action="CLOSE_INVESTIGATION" type="button">Close Investigation</button>
+            <button id="btnFileStr" class="action-btn btn-str" data-case-action="FILE_STR" type="button">File STR</button>
           </div>
         </div>
 
+        <div class="panel-card analyst-meta-bar">
+          <div class="meta-control-group">
+            <label class="select-label" for="analystAssignInput">Assigned Analyst:</label>
+            <input id="analystAssignInput" class="dark-input compact-input" type="text" placeholder="e.g. A. Nair (L2)" />
+          </div>
+          <div class="meta-control-group">
+            <label class="select-label" for="casePrioritySelect">Priority:</label>
+            <select id="casePrioritySelect" class="dark-select">
+              <option value="P1_CRITICAL">P1 Critical</option>
+              <option value="P2_HIGH">P2 High</option>
+              <option value="P3_MEDIUM">P3 Medium</option>
+              <option value="P4_LOW">P4 Low</option>
+            </select>
+          </div>
+          <div class="meta-control-group">
+            <label class="select-label" for="caseSeveritySelect">Severity:</label>
+            <select id="caseSeveritySelect" class="dark-select">
+              <option value="CRITICAL">CRITICAL</option>
+              <option value="HIGH">HIGH</option>
+              <option value="ELEVATED">ELEVATED</option>
+              <option value="LOW">LOW</option>
+            </select>
+          </div>
+          <div class="meta-control-group">
+            <label class="select-label" for="actionNotesInput">Audit Note:</label>
+            <input id="actionNotesInput" class="dark-input compact-input" type="text" placeholder="Optional analyst rationale for audit trail" />
+          </div>
+          <button id="btnSaveCaseMeta" class="mini-btn cyan-outline" type="button">Update Case Metadata</button>
+        </div>
+
         <div class="cockpit-grid">
-          <!-- Left: Confidence Meter + Evidence Matrix -->
+          <!-- Left: Confidence Meter + Evidence Matrix + Audit Trail -->
           <div class="cockpit-left">
             <div class="panel-card">
               <div class="panel-header">
@@ -275,7 +309,7 @@
             </div>
 
             <div class="panel-card">
-              <div class="panel-header">
+              <div class="panel-header compact">
                 <div>
                   <h2>Case Evidence &amp; Bank Hold Matrix</h2>
                   <p class="panel-sub">Synchronized consortium containment state</p>
@@ -283,18 +317,34 @@
               </div>
               <div id="cockpitEvidenceSummary"></div>
             </div>
+
+            <div class="panel-card">
+              <div class="panel-header compact">
+                <div>
+                  <h2>Immutable Audit Trail</h2>
+                  <p class="panel-sub">Append-only record of lifecycle transitions &amp; analyst actions</p>
+                </div>
+                <span class="badge badge-emerald" id="auditCountBadge">0 EVENTS</span>
+              </div>
+              <div id="caseAuditTrail" class="audit-trail-list"></div>
+            </div>
           </div>
 
-          <!-- Right: Cited AI Reasoning Panel -->
+          <!-- Right: Explainability View (Specialists + Separate Orchestrator Synthesis) & Reasoning -->
           <div class="panel-card cockpit-right">
-            <div class="panel-header">
+            <div class="panel-header compact">
               <div>
-                <h2>AI Reasoning Panel</h2>
-                <p class="panel-sub">Structured specialist insights &amp; counterfactual debate with mandatory citations</p>
+                <h2>Explainability View &amp; AI Reasoning</h2>
+                <p class="panel-sub">Specialist claims, evidence, confidence &amp; separate Decision Orchestrator synthesis</p>
               </div>
-              <button id="jumpToTimelineBtn" class="mini-btn cyan-outline" type="button">Open Full Timeline →</button>
+              <div class="inspector-mode-tabs">
+                <button id="tabExplainability" class="mini-btn cyan-outline active" type="button">Explainability</button>
+                <button id="tabReasoningLog" class="mini-btn emerald-outline" type="button">Step Log</button>
+                <button id="jumpToTimelineBtn" class="mini-btn slate-outline" type="button">Timeline →</button>
+              </div>
             </div>
-            <div id="cockpitReasoningFeed" class="reasoning-feed"></div>
+            <div id="explainabilityViewPane" class="explainability-pane"></div>
+            <div id="cockpitReasoningFeed" class="reasoning-feed" style="display:none;"></div>
           </div>
         </div>
       </section>
@@ -354,11 +404,18 @@
       <section id="view-cases" class="view-panel">
         <div class="cases-grid">
           <div class="panel-card">
-            <div class="panel-header">
+            <div class="panel-header compact">
               <div>
                 <h2>Fraud Case Management</h2>
-                <p class="panel-sub">Consortium-wide case lifecycle &amp; hold tracking</p>
+                <p class="panel-sub">Persisted active, escalated, completed &amp; dismissed investigation queues</p>
               </div>
+            </div>
+            <div id="caseQueueTabs" class="queue-tabs">
+              <button class="graph-filter-btn active" data-queue="ALL" type="button">All <span class="gf-count" id="qCntAll">0</span></button>
+              <button class="graph-filter-btn" data-queue="ACTIVE" type="button">Active <span class="gf-count" id="qCntActive">0</span></button>
+              <button class="graph-filter-btn" data-queue="ESCALATED" type="button">Escalated <span class="gf-count" id="qCntEscalated">0</span></button>
+              <button class="graph-filter-btn" data-queue="COMPLETED" type="button">Completed <span class="gf-count" id="qCntCompleted">0</span></button>
+              <button class="graph-filter-btn" data-queue="DISMISSED" type="button">Dismissed <span class="gf-count" id="qCntDismissed">0</span></button>
             </div>
             <div id="casesTableContainer"></div>
           </div>
@@ -396,7 +453,8 @@
         <input id="geminiKeyInput" class="dark-input" type="password" placeholder="AIza..." autocomplete="off" />
         <label class="select-label" for="geminiModelInput" style="margin-top:10px; display:block;">Gemini Model</label>
         <select id="geminiModelInput" class="dark-select" style="width:100%; margin-top:4px;">
-          <option value="gemini-2.5-flash">gemini-2.5-flash (Recommended — Low Latency)</option>
+          <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Recommended — Low Latency)</option>
+          <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
           <option value="gemini-2.5-pro">gemini-2.5-pro (Deep Forensic Reasoning)</option>
         </select>
         <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:14px;">

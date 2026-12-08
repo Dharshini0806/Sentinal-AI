@@ -144,7 +144,13 @@ class GeminiAgentClient:
         resp = None
         for attempt in range(4):
             try:
-                resp = self._post_fn(url, json=body, timeout=30)
+                resp = self._post_fn(url, json=body, timeout=45)
+            except requests.exceptions.Timeout as exc:
+                if attempt < 2:
+                    time.sleep(2.5 * (attempt + 1))
+                    continue
+                safe_msg = str(exc).replace(api_key, "***")
+                raise GeminiRuntimeError(f"Gemini HTTP request failed: {safe_msg}") from exc
             except Exception as exc:
                 safe_msg = str(exc).replace(api_key, "***")
                 raise GeminiRuntimeError(f"Gemini HTTP request failed: {safe_msg}") from exc

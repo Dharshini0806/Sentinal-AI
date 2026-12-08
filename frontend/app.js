@@ -4,6 +4,8 @@ const state = {
   unmaskCache: {},
   selectedView: "command",
   selectedCaseId: null,
+  selectedQueue: "ALL",
+  cockpitRightTab: "explainability",
   selectedGraphRingId: null,
   selectedGraphNode: null,
   graphHighlightFilter: "all",
@@ -245,19 +247,47 @@ function renderCaseSelectors() {
   }
 }
 
+function formatTimestampMs(ms) {
+  if (!ms) return "—";
+  const d = new Date(Number(ms));
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  const mmm = String(d.getMilliseconds()).padStart(3, "0");
+  return `${hh}:${mm}:${ss}.${mmm}`;
+}
+
+function statusBadgeClass(status) {
+  if (["FREEZE_RECOMMENDED", "CONTAINMENT_ACTIVE", "STR_FILED", "CLOSED"].includes(status)) return "badge-emerald";
+  if (["ESCALATED"].includes(status)) return "badge-crimson";
+  if (["FALSE_POSITIVE", "CLOSED_FALSE_POSITIVE"].includes(status)) return "badge-cyan";
+  return "badge-amber";
+}
+
 function renderCockpit() {
   const c = getSelectedCase();
-  if (!c) return;
+  if (!c) {
+    document.getElementById("explainabilityViewPane").innerHTML = '<div class="inspector-empty">No investigation selected yet. Trigger an attack scenario above.</div>';
+    document.getElementById("caseAuditTrail").innerHTML = '<div class="inspector-empty">No audit events recorded yet.</div>';
+    return;
+  }
 
   const statusBadge = document.getElementById("cockpitStatusBadge");
   statusBadge.textContent = c.status;
-  statusBadge.className = "badge " + (
-    c.status === "CONTAINMENT_ACTIVE" || c.status === "STR_FILED"
-      ? "badge-emerald"
-      : c.status === "CLOSED_FALSE_POSITIVE"
-      ? "badge-cyan"
-      : "badge-amber"
-  );
+  statusBadge.className = "badge " + statusBadgeClass(c.status);
+
+  const queueBadge = document.getElementById("cockpitQueueBadge");
+  if (queueBadge) {
+    queueBadge.textContent = `QUEUE: ${c.queue || "ACTIVE"}`;
+    queueBadge.className = "badge " + (c.queue === "ESCALATED" ? "badge-crimson" : (c.queue === "COMPLETED" ? "badge-emerald" : "badge-cyan"));
+  }
+
+  const assignEl = document.getElementById("analystAssignInput");
+  const prioEl = document.getElementById("casePrioritySelect");
+  const sevEl = document.getElementById("caseSeveritySelect");
+  if (assignEl) assignEl.value = c.assigned_analyst || "Unassigned";
+  if (prioEl) prioEl.value = c.priority || "P2_HIGH";
+  if (sevEl) sevEl.value = c.severity || "HIGH";
 
   // Confidence Meter Gauge
   const conf = c.confidence;
@@ -316,10 +346,103 @@ function renderCockpit() {
     </div>
     <div class="hold-chip-row">${holdChips}</div>`;
 
+  // Immutable Audit Trail
+  const audits = c.audit_trail || [];
+  const auditCountBadge = document.getElementById("auditCountBadge");
+  if (auditCountBadge) auditCountBadge.textContent = `${audits.length} EVENTS`;
+  const auditBox = document.getElementById("caseAuditTrail");
+  if (auditBox) {
+    auditBox.innerHTML = audits.length
+      ? audits
+          .map(
+            (a) => `
+        <div class="audit-item">
+          <div class="reason-head">
+            <strong class="cyan">${escapeHtml(a.action)}</strong>
+            <span class="mono-sm" style="color:var(--text-muted);">${escapeHtml(formatTimestampMs(a.timestamp_ms))} · ${escapeHtml(a.actor)}</span>
+          </div>
+          <div style="color:var(--text-secondary);">Transition: <strong>${escapeHtml(a.from_status)}</strong> → <strong>${escapeHtml(a.to_status)}</strong></div>
+          <div style="color:var(--text-muted); margin-top:2px;">${escapeHtml(a.notes || "")}</div>
+        </div>`
+          )
+          .join("")
+      : '<div class="inspector-empty">No audit events recorded yet.</div>';
+  }
+
+  // Explainability View (Specialist Claims + Separate Decision Orchestrator Synthesis)
+  renderExplainabilityView(c);
+
   // Cited AI Reasoning Panel
   const feed = document.getElementById("cockpitReasoningFeed");
   const steps = c.timeline_steps || [];
-  feed.innerHTML = steps.map(renderTimelineCardHtml).join("");
+  feed.innerHTML = steps.map((s, i) => renderTimelineCardHtml(s, i > 0 ? steps[i - 1].confidence_score : null)).join("");
+}
+
+function renderExplainabilityView(c) {
+  const box = document.getElementById("explainabilityViewPane");
+  if (!box) return;
+  const ds = c.debate_session || {};
+  const verdict = ds.orchestrator_verdict || {};
+  const collected = verdict.collected_responses || {};
+  const specialistEntries = Object.keys(collected).length
+    ? Object.values(collected)
+    : (ds.submissions || []).filter((s) => s.agent_id !== "AGENT_ORCH");
+
+  const orchSub = verdict.orchestrator_submission || (ds.submissions || []).find((s) => s.agent_id === "AGENT_ORCH");
+
+  if (!specialistEntries.length && !orchSub) {
+    box.innerHTML = `<div class="inspector-empty">${escapeHtml(c.summary || "No Gemini specialist debate submissions available for this case.")}</div>`;
+    return;
+  }
+
+  const specialistHtml = specialistEntries
+    .map((sub) => {
+      const evHtml = (sub.evidence || [])
+        .map(
+          (ev) => `<button class="citation-pill" data-cite-type="${escapeHtml(ev.type || "evidence")}" data-cite-ref="${escapeHtml(ev.ref_id)}" type="button" title="${escapeHtml(ev.value || "")}"><span>${escapeHtml(ev.label || ev.type || "Ref")}:</span><strong>${escapeHtml(shortToken(ev.ref_id))}</strong></button>`
+        )
+        .join("");
+      return `
+        <div class="specialist-claim-card">
+          <div class="reason-head">
+            <span class="reason-agent">${escapeHtml(sub.agent_name || sub.agent_id)}</span>
+            <span class="badge badge-violet">Confidence: ${Number(sub.confidence || 0).toFixed(1)} / 100</span>
+          </div>
+          <div class="card-section-label">Claim</div>
+          <div class="reason-title">${escapeHtml(sub.claim)}</div>
+          <div class="card-section-label">Reasoning</div>
+          <div class="reason-body">${escapeHtml(sub.reasoning)}</div>
+          <div class="card-section-label">Evidence</div>
+          <div class="citation-row">${evHtml}</div>
+        </div>`;
+    })
+    .join("");
+
+  const orchEvHtml = ((orchSub && orchSub.evidence) || [])
+    .map(
+      (ev) => `<button class="citation-pill" data-cite-type="${escapeHtml(ev.type || "evidence")}" data-cite-ref="${escapeHtml(ev.ref_id)}" type="button" title="${escapeHtml(ev.value || "")}"><span>${escapeHtml(ev.label || ev.type || "Ref")}:</span><strong>${escapeHtml(shortToken(ev.ref_id))}</strong></button>`
+    )
+    .join("");
+
+  const orchHtml = orchSub
+    ? `
+      <div class="orchestrator-synthesis-box">
+        <div class="reason-head">
+          <span class="reason-agent cyan">Decision Orchestrator Synthesis (Final Consensus)</span>
+          <span class="badge badge-emerald">${escapeHtml(verdict.status || ds.status || "CONVERGED")} · ${Number(orchSub.confidence || 0).toFixed(1)}/100</span>
+        </div>
+        <div class="reason-title" style="margin-top:4px;">${escapeHtml(verdict.winning_claim || orchSub.claim)}</div>
+        <div class="mono-sm" style="color:var(--text-secondary); margin-bottom:6px;">
+          Mean Specialist Confidence: ${verdict.mean_specialist_confidence ?? "—"} · Spread: ${verdict.confidence_spread ?? "—"}
+        </div>
+        <div class="card-section-label">Synthesis Reasoning</div>
+        <div class="reason-body">${escapeHtml(orchSub.reasoning)}</div>
+        <div class="card-section-label">Grounded Evidence</div>
+        <div class="citation-row">${orchEvHtml}</div>
+      </div>`
+    : "";
+
+  box.innerHTML = `${orchHtml}<div class="card-section-label" style="margin-top:6px;">Specialist Agent Assessments (${specialistEntries.length})</div>${specialistHtml}`;
 }
 
 function formatDurationMs(ms) {
@@ -334,7 +457,7 @@ function getAgentGoalForStep(step) {
   return spec ? spec.goal : "Autonomous fraud investigation reasoning";
 }
 
-function renderTimelineCardHtml(step) {
+function renderTimelineCardHtml(step, prevConfidence = null) {
   const citesHtml = (step.citations || [])
     .map(
       (ct) => `
@@ -346,9 +469,14 @@ function renderTimelineCardHtml(step) {
     .join("");
 
   const goalText = getAgentGoalForStep(step);
-  const confText = step.confidence_score != null ? `${Number(step.confidence_score).toFixed(1)} / 100` : "Pending Fusion";
+  const confText = step.confidence_score != null
+    ? (prevConfidence != null && prevConfidence !== step.confidence_score
+        ? `${Number(prevConfidence).toFixed(1)} → ${Number(step.confidence_score).toFixed(1)} / 100`
+        : `${Number(step.confidence_score).toFixed(1)} / 100`)
+    : "Pending Fusion";
   const confColor = step.confidence_score >= 85 ? "crimson" : (step.confidence_score >= 70 ? "amber" : "cyan");
   const timeText = formatDurationMs(step.duration_ms);
+  const tsText = formatTimestampMs(step.timestamp_ms);
 
   const jsonPreview = step.structured_output && Object.keys(step.structured_output).length
     ? `<details class="structured-toggle"><summary>Structured JSON Output</summary><pre class="spec-code">${escapeHtml(JSON.stringify(step.structured_output, null, 2))}</pre></details>`
@@ -358,7 +486,7 @@ function renderTimelineCardHtml(step) {
     <div class="reason-card type-${escapeHtml(step.step_type)}">
       <div class="reason-head">
         <span class="reason-agent">${escapeHtml(step.agent_name)}</span>
-        <span class="reason-seq">#${step.seq} · ${escapeHtml(step.step_type)} · ${escapeHtml(step.execution_mode)}</span>
+        <span class="reason-seq">#${step.seq} · ${escapeHtml(tsText)} · ${escapeHtml(step.step_type)} · ${escapeHtml(step.execution_mode)}</span>
       </div>
       <div class="reason-title">${escapeHtml(step.title)}</div>
 
@@ -441,13 +569,18 @@ function renderAgentTimelinePage() {
       .join("");
   }
 
-  // Vertical Connected Chronological Timeline
+  // Vertical Connected Chronological Timeline with Confidence Evolution
   const streamEl = document.getElementById("agentTimelineStream");
   if (!allSteps.length) {
     streamEl.innerHTML = '<div class="inspector-empty">Waiting for live SSE agent thought steps… Trigger an attack in the Simulation Control Center above.</div>';
   } else {
+    let lastConf = null;
     streamEl.innerHTML = allSteps
-      .map((s, idx) => `${idx > 0 ? '<div class="timeline-step-connector" aria-hidden="true">↓</div>' : ""}${renderTimelineCardHtml(s)}`)
+      .map((s, idx) => {
+        const card = renderTimelineCardHtml(s, lastConf);
+        if (s.confidence_score != null) lastConf = s.confidence_score;
+        return `${idx > 0 ? '<div class="timeline-step-connector" aria-hidden="true">↓</div>' : ""}${card}`;
+      })
       .join("");
   }
 
@@ -931,18 +1064,41 @@ function renderUnmaskResult(res) {
 }
 
 function renderCasesAndStr() {
-  const cases = state.snapshot?.cases || [];
+  const allCases = state.snapshot?.cases || [];
+  const qCounts = {
+    ALL: allCases.length,
+    ACTIVE: allCases.filter((c) => (c.queue || "ACTIVE") === "ACTIVE").length,
+    ESCALATED: allCases.filter((c) => c.queue === "ESCALATED").length,
+    COMPLETED: allCases.filter((c) => c.queue === "COMPLETED").length,
+    DISMISSED: allCases.filter((c) => c.queue === "DISMISSED").length,
+  };
+  const setTxt = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = String(v);
+  };
+  setTxt("qCntAll", qCounts.ALL);
+  setTxt("qCntActive", qCounts.ACTIVE);
+  setTxt("qCntEscalated", qCounts.ESCALATED);
+  setTxt("qCntCompleted", qCounts.COMPLETED);
+  setTxt("qCntDismissed", qCounts.DISMISSED);
+
+  const cases = state.selectedQueue === "ALL"
+    ? allCases
+    : allCases.filter((c) => (c.queue || "ACTIVE") === state.selectedQueue);
+
   const tableWrap = document.getElementById("casesTableContainer");
   if (!cases.length) {
-    tableWrap.innerHTML = '<div class="inspector-empty">No cases created yet.</div>';
-    document.getElementById("strReportPreview").innerHTML = "";
+    tableWrap.innerHTML = `<div class="inspector-empty">No investigations in ${escapeHtml(state.selectedQueue)} queue.</div>`;
+    if (!allCases.length) {
+      document.getElementById("strReportPreview").innerHTML = "";
+    }
     return;
   }
 
   tableWrap.innerHTML = `
     <table class="tx-table">
       <thead>
-        <tr><th>Case ID</th><th>Typology</th><th>Score</th><th>Exposure</th><th>Status</th><th></th></tr>
+        <tr><th>Case ID</th><th>Typology</th><th>Priority</th><th>Analyst</th><th>Score</th><th>Status</th><th>Updated</th><th></th></tr>
       </thead>
       <tbody>
         ${cases
@@ -951,9 +1107,11 @@ function renderCasesAndStr() {
           <tr>
             <td class="mono-sm cyan">${escapeHtml(c.case_id)}</td>
             <td>${escapeHtml(c.typology)}</td>
+            <td class="mono-sm">${escapeHtml(c.priority || "P2_HIGH")}</td>
+            <td>${escapeHtml(c.assigned_analyst || "Unassigned")}</td>
             <td class="tabular"><strong>${c.confidence.final_score}</strong></td>
-            <td class="tabular">${formatInr(c.total_exposure_inr)}</td>
-            <td><span class="badge badge-amber">${escapeHtml(c.status)}</span></td>
+            <td><span class="badge ${statusBadgeClass(c.status)}">${escapeHtml(c.status)}</span></td>
+            <td class="mono-sm">${escapeHtml(formatTimestampMs(c.updated_at_ms))}</td>
             <td><button class="mini-btn cyan-outline" data-select-str="${escapeHtml(c.case_id)}" type="button">Inspect</button></td>
           </tr>`
           )
@@ -1062,7 +1220,7 @@ function wireEvents() {
     );
   });
 
-  // Case selector & HITL buttons
+  // Case selector & 5+ Analyst Action buttons + Metadata updates
   document.getElementById("cockpitCaseSelect").addEventListener("change", (e) => {
     state.selectedCaseId = e.target.value;
     renderCockpit();
@@ -1070,25 +1228,57 @@ function wireEvents() {
     renderCasesAndStr();
   });
 
-  document.getElementById("btnApproveHold").addEventListener("click", async () => {
-    const c = getSelectedCase();
-    if (!c) return;
-    await apiPost(`/api/cases/${encodeURIComponent(c.case_id)}/action`, { action: "APPROVE_HOLD" });
-    showToast(`Synchronized PND Hold activated across ${c.involved_banks.length} banks`);
+  document.querySelectorAll("[data-case-action]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const c = getSelectedCase();
+      if (!c) return;
+      const action = btn.dataset.caseAction;
+      const notes = (document.getElementById("actionNotesInput")?.value || "").trim();
+      const actor = (document.getElementById("analystAssignInput")?.value || "").trim() || "Fraud Analyst";
+      await apiPost(`/api/cases/${encodeURIComponent(c.case_id)}/action`, {
+        action,
+        actor,
+        notes,
+      });
+      if (document.getElementById("actionNotesInput")) {
+        document.getElementById("actionNotesInput").value = "";
+      }
+      showToast(`${c.case_id}: ${action.replaceAll("_", " ")} recorded in audit trail`);
+    });
   });
 
-  document.getElementById("btnFileStr").addEventListener("click", async () => {
+  document.getElementById("btnSaveCaseMeta").addEventListener("click", async () => {
     const c = getSelectedCase();
     if (!c) return;
-    await apiPost(`/api/cases/${encodeURIComponent(c.case_id)}/action`, { action: "FILE_STR" });
-    showToast(`FIU-IND STR filed for ${c.case_id}`);
+    const assigned_analyst = (document.getElementById("analystAssignInput")?.value || "").trim() || "Unassigned";
+    const priority = document.getElementById("casePrioritySelect")?.value || "P2_HIGH";
+    const severity = document.getElementById("caseSeveritySelect")?.value || "HIGH";
+    const notes = (document.getElementById("actionNotesInput")?.value || "").trim();
+    await apiPost(`/api/cases/${encodeURIComponent(c.case_id)}/action`, {
+      action: "UPDATE_METADATA",
+      actor: assigned_analyst !== "Unassigned" ? assigned_analyst : "Fraud Ops Lead",
+      assigned_analyst,
+      priority,
+      severity,
+      notes: notes || `Assigned to ${assigned_analyst} (${priority}, ${severity})`,
+    });
+    showToast(`Updated ${c.case_id} assignment & priority`);
   });
 
-  document.getElementById("btnDismissCase").addEventListener("click", async () => {
-    const c = getSelectedCase();
-    if (!c) return;
-    await apiPost(`/api/cases/${encodeURIComponent(c.case_id)}/action`, { action: "DISMISS" });
-    showToast(`${c.case_id} marked False Positive`);
+  // Cockpit Right Pane Tabs (Explainability View vs Step Log)
+  document.getElementById("tabExplainability").addEventListener("click", () => {
+    state.cockpitRightTab = "explainability";
+    document.getElementById("tabExplainability").classList.add("active");
+    document.getElementById("tabReasoningLog").classList.remove("active");
+    document.getElementById("explainabilityViewPane").style.display = "flex";
+    document.getElementById("cockpitReasoningFeed").style.display = "none";
+  });
+  document.getElementById("tabReasoningLog").addEventListener("click", () => {
+    state.cockpitRightTab = "steps";
+    document.getElementById("tabReasoningLog").classList.add("active");
+    document.getElementById("tabExplainability").classList.remove("active");
+    document.getElementById("explainabilityViewPane").style.display = "none";
+    document.getElementById("cockpitReasoningFeed").style.display = "flex";
   });
 
   document.getElementById("jumpToTimelineBtn").addEventListener("click", () => switchView("timeline"));
@@ -1166,6 +1356,14 @@ function wireEvents() {
 
   // Delegated clicks for graph nodes, highlight filters, peer chips, citations, agent spec pills, and case quick-links
   document.body.addEventListener("click", (e) => {
+    const qBtn = e.target.closest("[data-queue]");
+    if (qBtn) {
+      state.selectedQueue = qBtn.dataset.queue;
+      document.querySelectorAll("[data-queue]").forEach((b) => b.classList.toggle("active", b === qBtn));
+      renderCasesAndStr();
+      return;
+    }
+
     const gFilterBtn = e.target.closest("[data-gfilter]");
     if (gFilterBtn) {
       state.graphHighlightFilter = gFilterBtn.dataset.gfilter;
@@ -1263,12 +1461,79 @@ function downloadFile(filename, content, mime) {
   URL.revokeObjectURL(a.href);
 }
 
+function pushLiveTimelineEvent(step) {
+  if (!state.snapshot) return;
+  state.snapshot.timeline_steps.push(step);
+  if (state.liveInvestigationId !== step.investigation_id) {
+    state.liveInvestigationId = step.investigation_id;
+    state.liveSteps = [step];
+  } else {
+    state.liveSteps.push(step);
+  }
+  const matchingCase = (state.snapshot.cases || []).find((c) => c.investigation_id === step.investigation_id);
+  if (matchingCase) {
+    matchingCase.timeline_steps.push(step);
+  }
+  if (state.selectedView === "timeline") {
+    renderAgentTimelinePage();
+    const streamEl = document.getElementById("agentTimelineStream");
+    if (streamEl) streamEl.scrollTop = streamEl.scrollHeight;
+  }
+}
+
 function connectSse() {
   const es = new EventSource("/api/stream");
   es.addEventListener("sim_status", (e) => {
     if (!state.snapshot) return;
     state.snapshot.simulator = JSON.parse(e.data);
     renderTopAndSim();
+  });
+
+  es.addEventListener("attack_injected", (e) => {
+    if (!state.snapshot) return;
+    const ev = JSON.parse(e.data);
+    state.selectedGraphRingId = ev.ring_id;
+
+if (state.selectedView === "graph") {
+  loadGraphForRing(ev.ring_id);
+}
+    pushLiveTimelineEvent({
+      step_id: `ATK-${ev.ring_id}`,
+      investigation_id: ev.ring_id,
+      seq: 0,
+      timestamp_ms: ev.timestamp_ms || Date.now(),
+      step_type: "ATTACK_INJECTED",
+      agent_id: "SIMULATOR",
+      agent_name: "Consortium Attack Injector",
+      agent_goal: "Inject adversarial cross-bank mule topology into live consortium rails.",
+      title: `Attack Injected → ${ev.attack_type} (${ev.ring_id})`,
+      reasoning: `Streamed ${ev.attack_type} scenario across sovereign bank nodes; pre-screener monitoring incoming hops.`,
+      citations: [{ type: "graph_metric", ref_id: ev.ring_id, label: "Ring ID", value: ev.attack_type }],
+      confidence_score: null,
+      duration_ms: 0,
+      execution_mode: "SSE_STREAM",
+    });
+  });
+
+  es.addEventListener("investigation_started", (e) => {
+    if (!state.snapshot) return;
+    const ev = JSON.parse(e.data);
+    pushLiveTimelineEvent({
+      step_id: `START-${ev.investigation_id}`,
+      investigation_id: ev.investigation_id,
+      seq: 0,
+      timestamp_ms: ev.timestamp_ms || Date.now(),
+      step_type: "INVESTIGATION_STARTED",
+      agent_id: "PRE_SCREENER",
+      agent_name: "Graph Pre-Screener",
+      agent_goal: "Trigger multi-agent swarm on anomalous cross-bank signal.",
+      title: `Investigation Started → ${ev.dominant_signal}`,
+      reasoning: `Triggered ${ev.investigation_id} for ${ev.ring_id} on dominant signal ${ev.dominant_signal}.`,
+      citations: [{ type: "tx_token", ref_id: ev.trigger_tx_token, label: "Trigger Tx", value: ev.ring_id }],
+      confidence_score: null,
+      duration_ms: 0,
+      execution_mode: "SSE_STREAM",
+    });
   });
 
   es.addEventListener("gemini_status", (e) => {
@@ -1281,6 +1546,51 @@ function connectSse() {
     if (!state.snapshot) return;
     state.snapshot.active_blackboard = JSON.parse(e.data);
     renderBlackboardPanel(getSelectedCase());
+  });
+
+  es.addEventListener("debate_progress", (e) => {
+    if (!state.snapshot) return;
+    const ev = JSON.parse(e.data);
+    const matchingCase = (state.snapshot.cases || []).find((c) => c.case_id === ev.case_id);
+    if (matchingCase) {
+      matchingCase.debate_session = matchingCase.debate_session || { submissions: [] };
+      matchingCase.debate_session.submissions = matchingCase.debate_session.submissions || [];
+      matchingCase.debate_session.submissions.push(ev.submission);
+      if (state.selectedView === "cockpit") renderExplainabilityView(matchingCase);
+    }
+  });
+
+  es.addEventListener("confidence_updated", (e) => {
+    if (!state.snapshot) return;
+    const ev = JSON.parse(e.data);
+    if (ev.confidence_breakdown && state.selectedView === "cockpit") {
+      const c = getSelectedCase();
+      if (c && c.investigation_id === ev.investigation_id) {
+        c.confidence = ev.confidence_breakdown;
+        renderCockpit();
+      }
+    }
+  });
+
+  es.addEventListener("orchestrator_verdict", (e) => {
+    if (!state.snapshot) return;
+    const ev = JSON.parse(e.data);
+    showToast(`Orchestrator Verdict: ${ev.verdict?.winning_claim || "Converged"} (${ev.verdict?.final_orchestrator_confidence ?? "—"}/100)`);
+  });
+
+  es.addEventListener("audit_event", (e) => {
+    if (!state.snapshot) return;
+    const ev = JSON.parse(e.data);
+    const matchingCase = (state.snapshot.cases || []).find((c) => c.case_id === ev.case_id);
+    if (matchingCase) {
+      matchingCase.audit_trail = matchingCase.audit_trail || [];
+      if (!matchingCase.audit_trail.some((a) => a.audit_id === ev.audit_id)) {
+        matchingCase.audit_trail.push(ev);
+      }
+      if (state.selectedView === "cockpit" && getSelectedCase()?.case_id === ev.case_id) {
+        renderCockpit();
+      }
+    }
   });
 
   es.addEventListener("transaction", (e) => {
@@ -1299,24 +1609,7 @@ function connectSse() {
   });
 
   es.addEventListener("timeline_step", (e) => {
-    if (!state.snapshot) return;
-    const step = JSON.parse(e.data);
-    state.snapshot.timeline_steps.push(step);
-    if (state.liveInvestigationId !== step.investigation_id) {
-      state.liveInvestigationId = step.investigation_id;
-      state.liveSteps = [step];
-    } else {
-      state.liveSteps.push(step);
-    }
-    const matchingCase = (state.snapshot.cases || []).find((c) => c.investigation_id === step.investigation_id);
-    if (matchingCase) {
-      matchingCase.timeline_steps.push(step);
-    }
-    if (state.selectedView === "timeline") {
-      renderAgentTimelinePage();
-      const streamEl = document.getElementById("agentTimelineStream");
-      if (streamEl) streamEl.scrollTop = streamEl.scrollHeight;
-    }
+    pushLiveTimelineEvent(JSON.parse(e.data));
   });
 
   es.addEventListener("case_updated", (e) => {
@@ -1335,9 +1628,11 @@ function connectSse() {
     } else {
       state.snapshot.cases[idx] = updated;
     }
-    state.snapshot.stats.active_rings = state.snapshot.cases.filter((c) => c.status !== "CLOSED_FALSE_POSITIVE").length;
+    state.snapshot.stats.active_rings = state.snapshot.cases.filter(
+      (c) => !["FALSE_POSITIVE", "CLOSED_FALSE_POSITIVE", "GEMINI_CONFIG_REQUIRED", "GEMINI_RUNTIME_ERROR"].includes(c.status)
+    ).length;
     state.snapshot.stats.funds_protected_inr = state.snapshot.cases
-      .filter((c) => c.status !== "CLOSED_FALSE_POSITIVE")
+      .filter((c) => !["FALSE_POSITIVE", "CLOSED_FALSE_POSITIVE", "GEMINI_CONFIG_REQUIRED", "GEMINI_RUNTIME_ERROR"].includes(c.status))
       .reduce((acc, c) => acc + c.total_exposure_inr, 0);
     renderAll();
   });
@@ -1352,24 +1647,17 @@ function connectSse() {
 
 async function bootstrap() {
   wireEvents();
+  connectSse();
   try {
     state.snapshot = await apiGet("/api/state");
     renderAll();
     if (state.selectedGraphRingId) {
       loadGraphForRing(state.selectedGraphRingId);
     }
-    // Wait briefly if initial seed case is finishing, then refresh once
-    if (!state.snapshot.cases.length) {
-      setTimeout(async () => {
-        state.snapshot = await apiGet("/api/state");
-        renderAll();
-      }, 2200);
-    }
   } catch (err) {
     showToast("Failed to load initial Sentinel AI state");
     console.error(err);
   }
-  connectSse();
 }
 
 bootstrap();

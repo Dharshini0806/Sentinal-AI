@@ -13,12 +13,13 @@ import threading
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+import uuid
 
 from backend.agents.gemini_runtime import GeminiAgentClient
 from backend.agents.orchestrator import DynamicAgentOrchestrator
 from backend.agents.registry import list_agent_specs
 from backend.graph_engine import TemporalGraphEngine
-from backend.models import BlindTransactionEvent, FraudCase, TimelineStep
+from backend.models import AuditEvent, BlindTransactionEvent, FraudCase, TimelineStep
 from backend.privacy_gateway import SovereignPrivacyGateway
 from backend.simulator import ConsortiumSimulator
 
@@ -31,9 +32,14 @@ DATA_DIR = ROOT_DIR / "data"
 class SentinelRuntime:
     """Central runtime wiring Sovereign Vaults, Graph Engine, Simulator, and Gemini 6-Agent Swarm."""
 
-    def __init__(self, step_delay_sec: float = 0.15, seed_initial_case: bool = True) -> None:
+    def __init__(
+        self,
+        step_delay_sec: float = 0.15,
+        seed_initial_case: bool = False,
+        db_path: Path | None = None,
+    ) -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        self.db_path = DATA_DIR / "sentinel.db"
+        self.db_path = db_path or (DATA_DIR / "sentinel.db")
         self._init_db()
 
         self._lock = threading.RLock()
@@ -42,6 +48,8 @@ class SentinelRuntime:
         self._timeline_steps: list[TimelineStep] = []
         self._blackboards: dict[str, dict[str, Any]] = {}
         self._active_ring_id: str | None = None
+
+        self._load_persisted_cases()
 
         self.gateway = SovereignPrivacyGateway()
         self.graph = TemporalGraphEngine()
@@ -52,6 +60,10 @@ class SentinelRuntime:
             on_timeline_step=self._handle_timeline_step,
             on_case_updated=self._handle_case_updated,
             on_blackboard_updated=self._handle_blackboard_updated,
+            on_investigation_started=lambda p: self._broadcast("investigation_started", p),
+            on_debate_progress=lambda p: self._broadcast("debate_progress", p),
+            on_confidence_updated=lambda p: self._broadcast("confidence_updated", p),
+            on_orchestrator_verdict=lambda p: self._broadcast("orchestrator_verdict", p),
             step_delay_sec=step_delay_sec,
         )
         self.simulator = ConsortiumSimulator(
@@ -73,11 +85,90 @@ class SentinelRuntime:
                     ring_id TEXT,
                     typology TEXT,
                     status TEXT,
+                    queue TEXT DEFAULT 'ACTIVE',
+                    assigned_analyst TEXT DEFAULT 'Unassigned',
+                    priority TEXT DEFAULT 'P2_HIGH',
+                    severity TEXT DEFAULT 'HIGH',
                     confidence_score REAL,
                     payload_json TEXT,
                     updated_at_ms INTEGER
                 )
                 """
+            )
+            # Safe schema migration for existing DB files
+            existing_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(cases)").fetchall()
+            }
+            for col, ddl in (
+                ("queue", "TEXT DEFAULT 'ACTIVE'"),
+                ("assigned_analyst", "TEXT DEFAULT 'Unassigned'"),
+                ("priority", "TEXT DEFAULT 'P2_HIGH'"),
+                ("severity", "TEXT DEFAULT 'HIGH'"),
+            ):
+                if col not in existing_cols:
+                    conn.execute(f"ALTER TABLE cases ADD COLUMN {col} {ddl}")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS audit_events (
+                    audit_id TEXT PRIMARY KEY,
+                    case_id TEXT NOT NULL,
+                    timestamp_ms INTEGER NOT NULL,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    from_status TEXT,
+                    to_status TEXT,
+                    notes TEXT,
+                    metadata_json TEXT
+                )
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _load_persisted_cases(self) -> None:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT payload_json FROM cases ORDER BY updated_at_ms DESC"
+            ).fetchall()
+            for (payload_json,) in rows:
+                try:
+                    case = FraudCase.from_dict(json.loads(payload_json))
+                    self._cases.append(case)
+                    if case.blackboard:
+                        self._blackboards[case.investigation_id] = case.blackboard
+                    self._timeline_steps.extend(case.timeline_steps)
+                except Exception:
+                    continue
+            if self._cases:
+                self._active_ring_id = self._cases[0].ring_id
+            if len(self._timeline_steps) > 400:
+                self._timeline_steps = self._timeline_steps[-400:]
+        finally:
+            conn.close()
+
+    def _persist_audit_event(self, ev: AuditEvent) -> None:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO audit_events
+                (audit_id, case_id, timestamp_ms, actor, action, from_status, to_status, notes, metadata_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ev.audit_id,
+                    ev.case_id,
+                    ev.timestamp_ms,
+                    ev.actor,
+                    ev.action,
+                    ev.from_status,
+                    ev.to_status,
+                    ev.notes,
+                    json.dumps(ev.metadata),
+                ),
             )
             conn.commit()
         finally:
@@ -89,14 +180,18 @@ class SentinelRuntime:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO cases
-                (case_id, ring_id, typology, status, confidence_score, payload_json, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                (case_id, ring_id, typology, status, queue, assigned_analyst, priority, severity, confidence_score, payload_json, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     case.case_id,
                     case.ring_id,
                     case.typology,
                     case.status,
+                    case.queue,
+                    case.assigned_analyst,
+                    case.priority,
+                    case.severity,
                     case.confidence.final_score,
                     json.dumps(case.to_dict()),
                     case.updated_at_ms,
@@ -105,6 +200,8 @@ class SentinelRuntime:
             conn.commit()
         finally:
             conn.close()
+        for ev in case.audit_trail:
+            self._persist_audit_event(ev)
 
     def _seed_demo_case(self) -> None:
         time.sleep(0.5)
@@ -170,29 +267,108 @@ class SentinelRuntime:
         self._persist_case(case)
         self._broadcast("case_updated", case.to_dict())
 
-    def apply_case_action(self, case_id: str, action: str) -> dict[str, Any] | None:
+    def apply_case_action(
+        self,
+        case_id: str,
+        action: str,
+        *,
+        actor: str = "Fraud Analyst",
+        notes: str = "",
+        assigned_analyst: str | None = None,
+        priority: str | None = None,
+        severity: str | None = None,
+    ) -> dict[str, Any] | None:
         with self._lock:
             target = next((c for c in self._cases if c.case_id == case_id), None)
             if not target:
                 return None
             now_ms = int(time.time() * 1000)
+            prev_status = target.status
             act = action.upper()
-            if act == "APPROVE_HOLD":
-                target.status = "CONTAINMENT_ACTIVE"
+            meta: dict[str, Any] = {}
+
+            if act in ("FREEZE_RECOMMENDED", "APPROVE_HOLD"):
+                target.status = "FREEZE_RECOMMENDED"
+                target.queue = "ACTIVE"
                 target.bank_hold_status = {b: "PND_HOLD_ACTIVE" for b in target.involved_banks}
+            elif act == "ESCALATE":
+                target.status = "ESCALATED"
+                target.queue = "ESCALATED"
+                target.priority = "P1_CRITICAL"
+                target.severity = "CRITICAL"
+            elif act in ("MARK_FALSE_POSITIVE", "DISMISS"):
+                target.status = "FALSE_POSITIVE"
+                target.queue = "DISMISSED"
+                target.bank_hold_status = {b: "RELEASED" for b in target.involved_banks}
+            elif act == "REQUEST_MORE_EVIDENCE":
+                target.status = "NEEDS_EVIDENCE"
+                target.queue = "ACTIVE"
+            elif act == "CLOSE_INVESTIGATION":
+                target.status = "CLOSED"
+                target.queue = "COMPLETED"
             elif act == "FILE_STR":
                 target.status = "STR_FILED"
+                target.queue = "COMPLETED"
                 target.bank_hold_status = {b: "PND_HOLD_AND_STR_FILED" for b in target.involved_banks}
-            elif act == "DISMISS":
-                target.status = "CLOSED_FALSE_POSITIVE"
-                target.bank_hold_status = {b: "RELEASED" for b in target.involved_banks}
+            elif act == "UPDATE_METADATA":
+                if assigned_analyst is not None:
+                    meta["assigned_analyst"] = assigned_analyst
+                    target.assigned_analyst = assigned_analyst.strip() or "Unassigned"
+                if priority is not None:
+                    meta["priority"] = priority
+                    target.priority = priority
+                if severity is not None:
+                    meta["severity"] = severity
+                    target.severity = severity
             else:
                 raise ValueError(f"Unsupported case action: {action}")
+
+            audit_ev = AuditEvent(
+                audit_id=f"AUD-{uuid.uuid4().hex[:8].upper()}",
+                case_id=case_id,
+                timestamp_ms=now_ms,
+                actor=actor,
+                action=act,
+                from_status=prev_status,
+                to_status=target.status,
+                notes=notes or f"Analyst executed {act} ({prev_status} → {target.status}).",
+                metadata=meta,
+            )
+            target.audit_trail.append(audit_ev)
             target.updated_at_ms = now_ms
             self._persist_case(target)
             payload = target.to_dict()
+            audit_payload = audit_ev.to_dict()
+        self._broadcast("audit_event", audit_payload)
         self._broadcast("case_updated", payload)
         return payload
+
+    def get_case_audit(self, case_id: str) -> list[dict[str, Any]]:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT audit_id, case_id, timestamp_ms, actor, action, from_status, to_status, notes, metadata_json
+                FROM audit_events WHERE case_id = ? ORDER BY timestamp_ms ASC
+                """,
+                (case_id,),
+            ).fetchall()
+            return [
+                {
+                    "audit_id": r[0],
+                    "case_id": r[1],
+                    "timestamp_ms": r[2],
+                    "actor": r[3],
+                    "action": r[4],
+                    "from_status": r[5],
+                    "to_status": r[6],
+                    "notes": r[7],
+                    "metadata": json.loads(r[8] or "{}"),
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
 
     def get_node_agent_explanation(self, acct_token: str, ring_id: str | None) -> dict[str, Any]:
         """Collects grounded agent explanations & citations for a clicked graph node."""
@@ -249,12 +425,12 @@ class SentinelRuntime:
         protected_inr = sum(
             c["total_exposure_inr"]
             for c in cases_out
-            if c["status"] not in ("CLOSED_FALSE_POSITIVE", "GEMINI_CONFIG_REQUIRED", "GEMINI_RUNTIME_ERROR")
+            if c["status"] not in ("FALSE_POSITIVE", "CLOSED_FALSE_POSITIVE", "GEMINI_CONFIG_REQUIRED", "GEMINI_RUNTIME_ERROR")
         )
         active_rings = sum(
             1
             for c in cases_out
-            if c["status"] not in ("CLOSED_FALSE_POSITIVE", "GEMINI_CONFIG_REQUIRED", "GEMINI_RUNTIME_ERROR")
+            if c["status"] not in ("FALSE_POSITIVE", "CLOSED_FALSE_POSITIVE", "GEMINI_CONFIG_REQUIRED", "GEMINI_RUNTIME_ERROR")
         )
 
         return {
@@ -323,6 +499,21 @@ def make_handler(runtime: SentinelRuntime):
 
             if path == "/api/cases":
                 self._send_json({"cases": runtime.get_snapshot()["cases"]})
+                return
+
+            if path.startswith("/api/cases/") and path.endswith("/audit"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4:
+                    self._send_json({"case_id": parts[2], "audit_trail": runtime.get_case_audit(parts[2])})
+                    return
+
+            if path.startswith("/api/cases/") and len(path.strip("/").split("/")) == 3:
+                case_id = path.strip("/").split("/")[2]
+                found = next((c for c in runtime.get_snapshot()["cases"] if c["case_id"] == case_id), None)
+                if not found:
+                    self._send_json({"error": "Case not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json(found)
                 return
 
             if path == "/api/blackboard":
@@ -425,12 +616,14 @@ def make_handler(runtime: SentinelRuntime):
                 except ValueError as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                     return
+                runtime._broadcast("attack_injected", {**res, "timestamp_ms": int(time.time() * 1000)})
                 runtime._broadcast("sim_status", runtime.simulator.status())
                 self._send_json(res)
                 return
 
             if path == "/api/sim/replay":
                 res = runtime.simulator.replay_last_attack()
+                runtime._broadcast("attack_injected", {**res, "replayed": True, "timestamp_ms": int(time.time() * 1000)})
                 runtime._broadcast("sim_status", runtime.simulator.status())
                 self._send_json(res)
                 return
@@ -448,7 +641,15 @@ def make_handler(runtime: SentinelRuntime):
                     case_id = parts[2]
                     action = body.get("action", "")
                     try:
-                        updated = runtime.apply_case_action(case_id, action)
+                        updated = runtime.apply_case_action(
+                            case_id,
+                            action,
+                            actor=str(body.get("actor") or "Fraud Analyst"),
+                            notes=str(body.get("notes") or ""),
+                            assigned_analyst=body.get("assigned_analyst"),
+                            priority=body.get("priority"),
+                            severity=body.get("severity"),
+                        )
                     except ValueError as exc:
                         self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                         return

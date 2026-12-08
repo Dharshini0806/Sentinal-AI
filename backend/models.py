@@ -199,12 +199,44 @@ class TimelineStep:
 
 
 @dataclass
+class AuditEvent:
+    """Immutable audit log entry recording every case lifecycle transition and analyst action."""
+
+    audit_id: str
+    case_id: str
+    timestamp_ms: int
+    actor: str
+    action: str
+    from_status: str
+    to_status: str
+    notes: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AuditEvent:
+        return cls(
+            audit_id=data["audit_id"],
+            case_id=data["case_id"],
+            timestamp_ms=int(data["timestamp_ms"]),
+            actor=data["actor"],
+            action=data["action"],
+            from_status=data.get("from_status", ""),
+            to_status=data.get("to_status", ""),
+            notes=data.get("notes", ""),
+            metadata=data.get("metadata", {}),
+        )
+
+
+@dataclass
 class FraudCase:
     case_id: str
     investigation_id: str
     ring_id: str
     typology: str
-    status: str  # OPEN | UNDER_INVESTIGATION | CONTAINMENT_ACTIVE | STR_FILED | CLOSED_FALSE_POSITIVE | BLOCKED_GEMINI_CONFIG
+    status: str  # OPEN | FREEZE_RECOMMENDED | ESCALATED | NEEDS_EVIDENCE | FALSE_POSITIVE | CLOSED | STR_FILED | GEMINI_CONFIG_REQUIRED | GEMINI_RUNTIME_ERROR
     recommended_action: str
     confidence: ConfidenceBreakdown
     total_exposure_inr: float
@@ -215,10 +247,15 @@ class FraudCase:
     created_at_ms: int
     updated_at_ms: int
     summary: str
+    queue: str = "ACTIVE"  # ACTIVE | COMPLETED | DISMISSED | ESCALATED
+    assigned_analyst: str = "Unassigned"
+    priority: str = "P2_HIGH"  # P1_CRITICAL | P2_HIGH | P3_MEDIUM | P4_LOW
+    severity: str = "HIGH"  # CRITICAL | HIGH | ELEVATED | LOW
     timeline_steps: list[TimelineStep] = field(default_factory=list)
     blackboard: dict[str, Any] = field(default_factory=dict)
     debate_session: dict[str, Any] = field(default_factory=dict)
     str_report: dict[str, Any] = field(default_factory=dict)
+    audit_trail: list[AuditEvent] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -227,6 +264,10 @@ class FraudCase:
             "ring_id": self.ring_id,
             "typology": self.typology,
             "status": self.status,
+            "queue": self.queue,
+            "assigned_analyst": self.assigned_analyst,
+            "priority": self.priority,
+            "severity": self.severity,
             "recommended_action": self.recommended_action,
             "confidence": self.confidence.to_dict(),
             "total_exposure_inr": round(self.total_exposure_inr, 2),
@@ -241,4 +282,67 @@ class FraudCase:
             "blackboard": self.blackboard,
             "debate_session": self.debate_session,
             "str_report": self.str_report,
+            "audit_trail": [a.to_dict() for a in self.audit_trail],
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FraudCase:
+        conf_d = data.get("confidence", {})
+        conf = ConfidenceBreakdown(
+            final_score=float(conf_d.get("final_score", 0.0)),
+            tier=conf_d.get("tier", "LOW"),
+            formula=conf_d.get("formula", ""),
+            factors=[ConfidenceFactor(**f) for f in conf_d.get("factors", [])],
+        )
+        steps = []
+        for s in data.get("timeline_steps", []):
+            cites = [EvidenceCitation(**c) for c in s.get("citations", [])]
+            steps.append(
+                TimelineStep(
+                    step_id=s["step_id"],
+                    investigation_id=s["investigation_id"],
+                    seq=int(s["seq"]),
+                    timestamp_ms=int(s["timestamp_ms"]),
+                    step_type=s["step_type"],
+                    agent_id=s["agent_id"],
+                    agent_name=s["agent_name"],
+                    agent_goal=s.get("agent_goal", ""),
+                    title=s["title"],
+                    reasoning=s["reasoning"],
+                    citations=cites,
+                    tool_used=s.get("tool_used"),
+                    tool_output_summary=s.get("tool_output_summary"),
+                    structured_output=s.get("structured_output", {}),
+                    confidence_score=s.get("confidence_score"),
+                    duration_ms=int(s.get("duration_ms", 0)),
+                    next_planned_agent=s.get("next_planned_agent"),
+                    execution_mode=s.get("execution_mode", "GEMINI_STRUCTURED"),
+                )
+            )
+        audits = [AuditEvent.from_dict(a) for a in data.get("audit_trail", [])]
+        return cls(
+            case_id=data["case_id"],
+            investigation_id=data["investigation_id"],
+            ring_id=data["ring_id"],
+            typology=data["typology"],
+            status=data["status"],
+            queue=data.get("queue", "ACTIVE"),
+            assigned_analyst=data.get("assigned_analyst", "Unassigned"),
+            priority=data.get("priority", "P2_HIGH"),
+            severity=data.get("severity", conf.tier),
+            recommended_action=data["recommended_action"],
+            confidence=conf,
+            total_exposure_inr=float(data.get("total_exposure_inr", 0.0)),
+            involved_banks=list(data.get("involved_banks", [])),
+            suspect_account_tokens=list(data.get("suspect_account_tokens", [])),
+            suspect_tx_tokens=list(data.get("suspect_tx_tokens", [])),
+            bank_hold_status=dict(data.get("bank_hold_status", {})),
+            created_at_ms=int(data["created_at_ms"]),
+            updated_at_ms=int(data["updated_at_ms"]),
+            summary=data.get("summary", ""),
+            timeline_steps=steps,
+            blackboard=data.get("blackboard", {}),
+            debate_session=data.get("debate_session", {}),
+            str_report=data.get("str_report", {}),
+            audit_trail=audits,
+        )

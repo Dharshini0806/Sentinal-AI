@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 from pathlib import Path
 import time
 import unittest
@@ -19,6 +20,7 @@ from backend.agents.tools import execute_agent_tool
 from backend.graph_engine import TemporalGraphEngine
 from backend.models import EvidenceCitation, LocalAccountRecord
 from backend.privacy_gateway import SovereignPrivacyGateway
+from backend.server import SentinelRuntime
 from backend.simulator import ConsortiumSimulator
 
 
@@ -578,6 +580,117 @@ class TestSentinelPhase2(unittest.TestCase):
             self.assertTrue(len(sub["reasoning"]) > 10)
         self.assertIsNotNone(bb.debate_session)
         self.assertEqual(bb.debate_session["status"], "CONVERGED")
+
+    def test_phase3_case_persistence_queues_analyst_actions_and_immutable_audit_trail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "phase3_test.db"
+            rt = SentinelRuntime(step_delay_sec=0.0, seed_initial_case=False, db_path=db_path)
+            try:
+                def stub_post(url: str, json: dict, timeout: int = 25):
+                    sys_txt = json["systemInstruction"]["parts"][0]["text"]
+                    ring_events = [e for e in rt.graph.get_recent_events(limit=40) if e.get("ring_id")]
+                    anchor_tx = ring_events[0]["tx_token"]
+                    ref_obj = [{"ref_id": anchor_tx, "label": "Trigger", "value": "Layering"}]
+                    if "Decision Orchestrator Agent" in sys_txt:
+                        user_txt = json["contents"][0]["parts"][0]["text"]
+                        bb = json_loads_from_marker(user_txt, "BLACKBOARD_STATE:\n")
+                        comp = set(bb["completed_agents"])
+                        for aid in ("AGENT_GRAPH", "AGENT_TX", "AGENT_ID", "AGENT_RISK", "AGENT_XAI"):
+                            if aid not in comp:
+                                return _StubResp({"candidates": [{"content": {"parts": [{"text": json_dumps({
+                                    "next_agent": aid,
+                                    "action_type": "DISPATCH_SPECIALIST",
+                                    "planning_rationale": f"Dispatch {aid}",
+                                    "challenge_query": "",
+                                    "containment_tier": "CRITICAL_CONSORTIUM_FREEZE_AND_STR",
+                                    "investigation_complete": False,
+                                    "evidence_references": ref_obj,
+                                })}]}}]})
+                        return _StubResp({"candidates": [{"content": {"parts": [{"text": json_dumps({
+                            "next_agent": "ACTION_GATE",
+                            "action_type": "FINALIZE_GATE",
+                            "planning_rationale": "Finalize containment.",
+                            "challenge_query": "",
+                            "containment_tier": "CRITICAL_CONSORTIUM_FREEZE_AND_STR",
+                            "investigation_complete": True,
+                            "evidence_references": ref_obj,
+                        })}]}}]})
+
+                    if "tools" in json:
+                        first_tool = json["tools"][0]["functionDeclarations"][0]["name"]
+                        args = {"rebuttal_verified": True} if first_tool == "evaluate_weighted_confidence" else {}
+                        return _StubResp({"candidates": [{"content": {"parts": [{"functionCall": {"name": first_tool, "args": args}}]}}]})
+
+                    if "Identity Intelligence Agent" in sys_txt:
+                        out = {"identity_risk_score": 88.0, "shared_device_count": 1, "fresh_kyc_count": 2, "dormant_reactivated_count": 1, "key_finding": "Shared device", "reasoning": "Device reuse.", "recommended_next_focus": "Risk", "evidence_references": ref_obj}
+                    elif "Transaction Intelligence Agent" in sys_txt:
+                        out = {"tx_risk_score": 94.0, "avg_pass_through_pct": 96.0, "min_hop_latency_sec": 28.0, "smurf_tx_count": 0, "is_benign_merchant_pattern": False, "key_finding": "Rapid pass-through", "reasoning": "96% pass-through.", "recommended_next_focus": "ID", "evidence_references": ref_obj}
+                    elif "Network Graph Intelligence Agent" in sys_txt:
+                        out = {"graph_risk_score": 92.0, "topology_pattern": "MULTI_BANK_LAYERING_CHAIN", "bank_count": 4, "cross_bank_edges": 6, "key_finding": "4-bank layering", "reasoning": "4 banks bridged.", "recommended_next_focus": "TX", "evidence_references": ref_obj}
+                    elif "Risk Assessment Agent" in sys_txt:
+                        out = {"final_score": 90.0, "confidence_tier": "CRITICAL", "typology": "RAPID_CROSS_BANK_LAYERING", "needs_challenge": False, "challenge_target": "", "challenge_query": "", "reasoning": "Critical layering risk.", "evidence_references": ref_obj}
+                    else:
+                        out = {"citation_audit_passed": True, "executive_rationale": "Grounded STR.", "counterfactual_summary": "Non-merchant.", "reasoning": "All cited.", "evidence_references": ref_obj}
+                    return _StubResp({"candidates": [{"content": {"parts": [{"text": json_dumps(out)}]}}]})
+
+                rt.orchestrator.gemini = GeminiAgentClient(api_key="stub-key", post_fn=stub_post)
+                rt.simulator.inject_attack("LAYERING")
+                deadline = time.time() + 8.0
+                while not rt._cases and time.time() < deadline:
+                    time.sleep(0.1)
+                self.assertEqual(len(rt._cases), 1)
+                case = rt._cases[0]
+                cid = case.case_id
+                self.assertEqual(case.queue, "ACTIVE")
+                self.assertEqual(len(case.audit_trail), 1)
+
+                # Test metadata update & all 5 analyst actions
+                u = rt.apply_case_action(cid, "UPDATE_METADATA", actor="Lead", assigned_analyst="A. Nair", priority="P1_CRITICAL", severity="CRITICAL")
+                self.assertEqual(u["assigned_analyst"], "A. Nair")
+
+                u = rt.apply_case_action(cid, "REQUEST_MORE_EVIDENCE", actor="A. Nair", notes="Need device logs")
+                self.assertEqual(u["status"], "NEEDS_EVIDENCE")
+                self.assertEqual(u["queue"], "ACTIVE")
+
+                u = rt.apply_case_action(cid, "FREEZE_RECOMMENDED", actor="A. Nair", notes="Hold all 4 banks")
+                self.assertEqual(u["status"], "FREEZE_RECOMMENDED")
+                self.assertTrue(all(v == "PND_HOLD_ACTIVE" for v in u["bank_hold_status"].values()))
+
+                u = rt.apply_case_action(cid, "ESCALATE", actor="A. Nair", notes="Escalate to L3 FIU")
+                self.assertEqual(u["status"], "ESCALATED")
+                self.assertEqual(u["queue"], "ESCALATED")
+
+                u = rt.apply_case_action(cid, "MARK_FALSE_POSITIVE", actor="L3 Lead", notes="Verified false positive")
+                self.assertEqual(u["status"], "FALSE_POSITIVE")
+                self.assertEqual(u["queue"], "DISMISSED")
+
+                u = rt.apply_case_action(cid, "CLOSE_INVESTIGATION", actor="L3 Lead", notes="Closing case")
+                self.assertEqual(u["status"], "CLOSED")
+                self.assertEqual(u["queue"], "COMPLETED")
+
+                audit_rows = rt.get_case_audit(cid)
+                self.assertEqual(len(audit_rows), 7)  # 1 created + 1 metadata + 5 analyst actions
+                self.assertEqual(
+                    [r["action"] for r in audit_rows],
+                    ["CASE_CREATED", "UPDATE_METADATA", "REQUEST_MORE_EVIDENCE", "FREEZE_RECOMMENDED", "ESCALATE", "MARK_FALSE_POSITIVE", "CLOSE_INVESTIGATION"],
+                )
+            finally:
+                rt.simulator.stop()
+
+            # Restart a brand-new SentinelRuntime pointing at the same SQLite DB and verify persistence
+            rt2 = SentinelRuntime(step_delay_sec=0.0, seed_initial_case=False, db_path=db_path)
+            try:
+                snap = rt2.get_snapshot()
+                self.assertEqual(len(snap["cases"]), 1)
+                restored = snap["cases"][0]
+                self.assertEqual(restored["case_id"], cid)
+                self.assertEqual(restored["status"], "CLOSED")
+                self.assertEqual(restored["queue"], "COMPLETED")
+                self.assertEqual(restored["assigned_analyst"], "A. Nair")
+                self.assertEqual(len(restored["audit_trail"]), 7)
+                self.assertEqual(restored["debate_session"]["status"], "CONVERGED")
+            finally:
+                rt2.simulator.stop()
 
 
 def json_dumps(obj: dict) -> str:

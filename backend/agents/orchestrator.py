@@ -16,7 +16,7 @@ from backend.agents.gemini_runtime import (
 from backend.agents.registry import AGENT_SPECS
 from backend.agents.tools import tool_compute_confidence_meter
 from backend.graph_engine import TemporalGraphEngine
-from backend.models import ConfidenceBreakdown, EvidenceCitation, FraudCase, TimelineStep
+from backend.models import AuditEvent, ConfidenceBreakdown, EvidenceCitation, FraudCase, TimelineStep
 from backend.str_generator import build_fiu_ind_str
 
 
@@ -30,6 +30,10 @@ class DynamicAgentOrchestrator:
         on_timeline_step: Callable[[TimelineStep], None] | None = None,
         on_case_updated: Callable[[FraudCase], None] | None = None,
         on_blackboard_updated: Callable[[dict[str, Any]], None] | None = None,
+        on_investigation_started: Callable[[dict[str, Any]], None] | None = None,
+        on_debate_progress: Callable[[dict[str, Any]], None] | None = None,
+        on_confidence_updated: Callable[[dict[str, Any]], None] | None = None,
+        on_orchestrator_verdict: Callable[[dict[str, Any]], None] | None = None,
         step_delay_sec: float = 0.15,
     ) -> None:
         self.graph_engine = graph_engine
@@ -37,6 +41,10 @@ class DynamicAgentOrchestrator:
         self.on_timeline_step = on_timeline_step
         self.on_case_updated = on_case_updated
         self.on_blackboard_updated = on_blackboard_updated
+        self.on_investigation_started = on_investigation_started
+        self.on_debate_progress = on_debate_progress
+        self.on_confidence_updated = on_confidence_updated
+        self.on_orchestrator_verdict = on_orchestrator_verdict
         self.step_delay_sec = step_delay_sec
 
     def _emit_step(
@@ -84,6 +92,18 @@ class DynamicAgentOrchestrator:
             structured_payload=trigger,
             evidence_references=[trigger_cite],
         )
+
+        if self.on_investigation_started:
+            self.on_investigation_started(
+                {
+                    "investigation_id": inv_id,
+                    "case_id": case_id,
+                    "ring_id": ring_id,
+                    "dominant_signal": dominant_signal,
+                    "trigger_tx_token": trigger_tx,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+            )
 
         steps: list[TimelineStep] = []
         seq = 1
@@ -281,7 +301,7 @@ class DynamicAgentOrchestrator:
                     if step_conf is not None
                     else float((blackboard.confidence_breakdown or {}).get("final_score", 75.0))
                 )
-                debate_session.submit_argument(
+                debate_arg = debate_session.submit_argument(
                     agent_id=next_agent,
                     agent_name=spec.name,
                     claim=title,
@@ -291,6 +311,29 @@ class DynamicAgentOrchestrator:
                     stance=debate_stance,
                     round_num=debate_round,
                 )
+                if self.on_debate_progress:
+                    self.on_debate_progress(
+                        {
+                            "investigation_id": inv_id,
+                            "case_id": case_id,
+                            "ring_id": ring_id,
+                            "session_id": debate_session.session_id,
+                            "submission": debate_arg.to_dict(),
+                            "submission_count": len(debate_session.submissions),
+                        }
+                    )
+                if self.on_confidence_updated and (step_conf is not None or blackboard.confidence_breakdown):
+                    self.on_confidence_updated(
+                        {
+                            "investigation_id": inv_id,
+                            "case_id": case_id,
+                            "agent_id": next_agent,
+                            "agent_name": spec.name,
+                            "confidence_score": debate_conf,
+                            "confidence_breakdown": blackboard.confidence_breakdown,
+                            "timestamp_ms": int(time.time() * 1000),
+                        }
+                    )
                 if step_type in ("CHALLENGE", "REBUTTAL"):
                     debate_round += 1
 
@@ -326,13 +369,23 @@ class DynamicAgentOrchestrator:
                         blackboard.agent_outputs.get("AGENT_RISK", {}).get("final_score", 80.0),
                     )
                 )
-                debate_session.collect_and_synthesize(
+                verdict = debate_session.collect_and_synthesize(
                     orchestrator_claim=f"Consortium verdict: {final_containment_tier}",
                     orchestrator_evidence=last_plan_cites,
                     orchestrator_confidence=final_conf_val,
                     orchestrator_reasoning=last_plan_rationale,
                 )
                 blackboard.debate_session = debate_session.to_dict()
+                if self.on_orchestrator_verdict:
+                    self.on_orchestrator_verdict(
+                        {
+                            "investigation_id": inv_id,
+                            "case_id": case_id,
+                            "ring_id": ring_id,
+                            "verdict": verdict,
+                            "timestamp_ms": int(time.time() * 1000),
+                        }
+                    )
 
             blackboard.status = "COMPLETED"
             return self._build_completed_case(
@@ -440,12 +493,33 @@ class DynamicAgentOrchestrator:
             recommended_action=containment_tier,
         )
 
+        priority = (
+            "P1_CRITICAL"
+            if confidence.tier == "CRITICAL"
+            else ("P2_HIGH" if confidence.tier == "HIGH" else ("P3_MEDIUM" if confidence.tier == "ELEVATED" else "P4_LOW"))
+        )
+        initial_audit = AuditEvent(
+            audit_id=f"AUD-{uuid.uuid4().hex[:8].upper()}",
+            case_id=case_id,
+            timestamp_ms=now_ms,
+            actor="AGENT_ORCH",
+            action="CASE_CREATED",
+            from_status="NONE",
+            to_status="OPEN",
+            notes=f"Investigation {inv_id} completed with {confidence.final_score}/100 ({confidence.tier}); recommended {containment_tier}.",
+            metadata={"typology": typology, "exposure_inr": forensics.get("unique_exposure_inr", 0.0)},
+        )
+
         case = FraudCase(
             case_id=case_id,
             investigation_id=inv_id,
             ring_id=ring_id,
             typology=typology,
             status="OPEN",
+            queue="ACTIVE",
+            assigned_analyst="Unassigned",
+            priority=priority,
+            severity=confidence.tier,
             recommended_action=containment_tier,
             confidence=confidence,
             total_exposure_inr=forensics.get("unique_exposure_inr", 0.0),
@@ -460,6 +534,7 @@ class DynamicAgentOrchestrator:
             blackboard=blackboard.to_dict(),
             debate_session=blackboard.debate_session or {},
             str_report=str_report,
+            audit_trail=[initial_audit],
         )
         if self.on_case_updated:
             self.on_case_updated(case)
@@ -485,12 +560,26 @@ class DynamicAgentOrchestrator:
             formula="Awaiting Gemini multi-agent reasoning (no simulated scores emitted).",
             factors=[],
         )
+        blocked_audit = AuditEvent(
+            audit_id=f"AUD-{uuid.uuid4().hex[:8].upper()}",
+            case_id=case_id,
+            timestamp_ms=now_ms,
+            actor="GEMINI_RUNTIME",
+            action=err_kind,
+            from_status="NONE",
+            to_status=err_kind,
+            notes=err_msg,
+        )
         case = FraudCase(
             case_id=case_id,
             investigation_id=inv_id,
             ring_id=ring_id,
             typology=f"PENDING_GEMINI ({forensics.get('scenario_tag', 'ANOMALY')})",
             status=err_kind,
+            queue="ACTIVE",
+            assigned_analyst="Unassigned",
+            priority="P3_MEDIUM",
+            severity="LOW",
             recommended_action="CONFIGURE_GEMINI_API_KEY",
             confidence=empty_conf,
             total_exposure_inr=forensics.get("unique_exposure_inr", 0.0),
@@ -504,6 +593,7 @@ class DynamicAgentOrchestrator:
             timeline_steps=steps,
             blackboard=blackboard.to_dict(),
             str_report={},
+            audit_trail=[blocked_audit],
         )
         if self.on_case_updated:
             self.on_case_updated(case)
