@@ -14,6 +14,14 @@ env/
 # Database
 *.db
 
+# Node.js
+node_modules/
+npm-debug.log*
+
+# Build output
+dist/
+build/
+
 # IDE
 .vscode/
 .idea/
