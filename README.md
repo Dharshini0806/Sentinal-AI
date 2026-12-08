@@ -102,28 +102,42 @@ Sentinel AI addresses these challenges through collaborative AI-powered investig
 
 ---
 
-# Repository Structure
+## 📂 Repository Structure
 
-```
+```text
 Sentinel-AI
 │
-├── backend/
-│   ├── api/
+├── backend
 │   ├── agents/
-│   ├── models/
-│   └── services/
+│   ├── __init__.py
+│   ├── graph_engine.py
+│   ├── models.py
+│   ├── privacy_gateway.py
+│   ├── server.py
+│   ├── simulator.py
+│   └── str_generator.py
 │
-├── frontend/
-│   ├── src/
-│   ├── public/
-│   └── components/
+├── docs
+│   ├── screenshots/
+│   │   ├── Dashboard.png
+│   │   ├── case-history.png
+│   │   ├── flow-graphs.png
+│   │   ├── multi-agent-model.png
+│   │   └── risk-score.png
+│   │
+│   ├── Sentinel AI Architectural Flow.png
+│   └── sentinel_ai_workflow.png
+│
+├── frontend
+│   ├── app.js
+│   ├── index.html
+│   └── styles.css
 │
 ├── tests/
 │
-├── README.md
-└── .gitignore
+├── .gitignore
+└── README.md
 ```
-
 ---
 
 # Getting Started
@@ -185,6 +199,63 @@ npm start
 - LLM-assisted investigation reports
 - Blockchain audit logging
 - Production deployment on Kubernetes
+
+---
+## 🏗️ System Architecture
+
+<p align="center">
+  <img src="docs/Sentinel%20AI%20Architectural%20Flow.png" alt="Sentinel AI Architecture" width="950">
+</p>
+
+---
+
+## 🔄 System Workflow
+
+<p align="center">
+  <img src="docs/sentinel_ai_workflow.png" alt="Sentinel AI Workflow" width="950">
+</p>
+
+---
+
+# 📸 Application Screenshots
+
+## Dashboard
+
+<p align="center">
+  <img src="docs/screenshots/Dashboard.png" alt="Dashboard" width="900">
+</p>
+
+---
+
+## Risk Score Analysis
+
+<p align="center">
+  <img src="docs/screenshots/risk-score.png" alt="Risk Score" width="900">
+</p>
+
+---
+
+## Multi-Agent Reasoning
+
+<p align="center">
+  <img src="docs/screenshots/multi-agent-model.png" alt="Multi-Agent Model" width="900">
+</p>
+
+---
+
+## Flow Graph Analysis
+
+<p align="center">
+  <img src="docs/screenshots/flow-graphs.png" alt="Flow Graphs" width="900">
+</p>
+
+---
+
+## Case History
+
+<p align="center">
+  <img src="docs/screenshots/case-history.png" alt="Case History" width="900">
+</p>
 
 ---
 
