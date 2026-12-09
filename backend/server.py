@@ -664,7 +664,7 @@ def make_handler(runtime: SentinelRuntime):
     return SentinelHandler
 
 
-def run_server(host: str = "127.0.0.1", port: int = 8080) -> None:
+def run_server(host: str = "0.0.0.0", port: int = 8080) -> None:
     runtime = SentinelRuntime()
     server = ThreadingHTTPServer((host, port), make_handler(runtime))
     print(f"Sentinel AI Command Center listening on http://{host}:{port}", flush=True)
