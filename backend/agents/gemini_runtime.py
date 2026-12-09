@@ -101,6 +101,8 @@ class GeminiAgentClient:
         self._runtime_api_key = (api_key or "").strip()
         self._runtime_model = (model or "").strip()
         self._post_fn = post_fn or requests.post
+        self._is_real_http = post_fn is None
+        self._last_request_ts = 0.0
 
     def set_config(self, api_key: str, model: str | None = None) -> dict[str, Any]:
         with self._lock:
@@ -142,12 +144,19 @@ class GeminiAgentClient:
             )
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         resp = None
-        for attempt in range(4):
+        for attempt in range(6):
+            if self._is_real_http:
+                with self._lock:
+                    now = time.monotonic()
+                    elapsed = now - self._last_request_ts
+                    if elapsed < 4.1:
+                        time.sleep(4.1 - elapsed)
+                    self._last_request_ts = time.monotonic()
             try:
                 resp = self._post_fn(url, json=body, timeout=45)
             except requests.exceptions.Timeout as exc:
-                if attempt < 2:
-                    time.sleep(2.5 * (attempt + 1))
+                if attempt < 4:
+                    time.sleep(3.0 * (attempt + 1))
                     continue
                 safe_msg = str(exc).replace(api_key, "***")
                 raise GeminiRuntimeError(f"Gemini HTTP request failed: {safe_msg}") from exc
@@ -160,10 +169,10 @@ class GeminiAgentClient:
                 break
 
             detail = getattr(resp, "text", "")[:500].replace(api_key, "***")
-            if status_code in (429, 503) and attempt < 3:
+            if status_code in (429, 503) and attempt < 5:
                 match = re.search(r"retry(?:Delay| in)\s*[:\"]*\s*([0-9]+(?:\.[0-9]+)?)s", detail, re.IGNORECASE)
-                delay = float(match.group(1)) + 1.5 if match else (12.0 * (attempt + 1))
-                delay = max(3.0, min(delay, 45.0))
+                delay = float(match.group(1)) + 1.5 if match else (10.0 * (attempt + 1))
+                delay = max(4.0, min(delay, 62.0))
                 time.sleep(delay)
                 continue
             raise GeminiRuntimeError(f"Gemini API error ({status_code or 'unknown'}): {detail}")
@@ -256,9 +265,9 @@ class GeminiAgentClient:
         tool_logs: list[dict[str, Any]] = []
         decls = to_function_declarations(spec.tools)
 
-        # Phase A: Mandatory Gemini Tool-Calling Loop (mode=ANY on Turn 1, mode=AUTO on Turn 2 if chaining)
-        for turn_idx in range(2):
-            fc_mode = "ANY" if turn_idx == 0 else "AUTO"
+        # Phase A: Mandatory Gemini Tool-Calling Turn (mode=ANY forces parallel forensic tool invocations before synthesis)
+        for turn_idx in range(1):
+            fc_mode = "ANY"
             tool_body = {
                 "systemInstruction": {"parts": [{"text": system_text}]},
                 "contents": contents,
